@@ -1,0 +1,38 @@
+#!/usr/bin/env vixen
+# wordcount.vix <file> — count words and show the top ones
+# run: vixen examples/wordcount.vix README.md
+
+if len(args) < 1 {
+    eprint("usage: vixen wordcount.vix <file>")
+    exit(1)
+}
+
+let text = read(args[0]).lower()
+
+let counts = {}
+for word in split(text, " ") {
+    let w = word.trim("\n\t.,:;!?()\"'-")
+    if len(w) == 0 { continue }
+    if w in counts {
+        counts[w] += 1
+    } else {
+        counts[w] = 1
+    }
+}
+
+let words = keys(counts)
+words.sort()
+print("unique words: " + str(len(words)))
+
+let best = []
+for w in words {
+    best.push([counts[w], w])
+}
+best.sort()
+best.reverse()
+
+print("top 10:")
+for i in 0..10 {
+    if i >= len(best) { break }
+    print("  " + str(best[i][0]) + "  " + best[i][1])
+}

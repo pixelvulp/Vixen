@@ -1,0 +1,254 @@
+# The Vixen Language Reference
+
+Vixen is a small scripting language for people and foxes. This is the complete
+reference. Everything here is implemented by `vixen.c` with no dependencies.
+
+## Running Vixen
+
+```sh
+cc -O2 -o vixen vixen.c -lm     # build
+vixen script.vix [args...]      # run a script
+vixen -e 'print("hi")'          # run a line of code
+vixen                           # interactive REPL
+vixen --version | --help
+```
+
+Inside a script:
+
+- `args` — a list of the arguments passed after the script (`args[0]` is the first one)
+- `program` — the path of the running script
+
+A script with a shebang can be made executable:
+
+```vix
+#!/usr/bin/env vixen
+print("run me directly")
+```
+
+## Values
+
+| Type    | Examples                | Notes                                   |
+|---------|-------------------------|-----------------------------------------|
+| `nil`   | `nil`                   | "nothing yet"                           |
+| `bool`  | `true`, `false`         |                                         |
+| `int`   | `42`, `-7`              | 64-bit integers                         |
+| `float` | `3.14`, `1e6`           | 64-bit floats                           |
+| `str`   | `"hello"`               | immutable, UTF-8 bytes                  |
+| `list`  | `[1, "two", [3]]`       | mutable, mixed types, negative indexing |
+| `map`   | `{name: "fox", n: 3}`   | mutable, insertion-ordered              |
+| `fn`    | `fn (x) { return x }`   | first-class, closures included          |
+
+Comments start with `#` (or `//`) and run to the end of the line.
+
+Truthiness: only `nil` and `false` are false. Everything else — `0`, `""`,
+`[]` — is true.
+
+## Variables
+
+```vix
+let x = 1          # declare
+x = 2              # assign
+x += 3             # compound assign: += -= *= /= %=
+```
+
+Assignment to an undeclared name is an error — declare it with `let` first.
+Variables declared inside `{ ... }` blocks are local to that block.
+
+## Control flow
+
+```vix
+if x > 10 {
+    print("big")
+} else if x > 5 {
+    print("medium")
+} else {
+    print("small")
+}
+
+while n > 0 { n -= 1 }
+
+for i in 1..4 { print(i) }        # ranges: 1, 2, 3 (end is exclusive)
+for v in [10, 20] { print(v) }    # list values
+for v, i in [10, 20] { }          # value and index
+for k, v in {a: 1} { }            # key and value
+for c in "fox" { }                # characters
+```
+
+`break` and `continue` work in both loops. A range with a step:
+`1..10..2` is not valid syntax — use `range(1, 10, 2)`.
+
+## Functions
+
+```vix
+fn add(a, b) {
+    return a + b
+}
+
+let anon = fn (x) { return x * 2 }
+
+fn counter() {
+    let n = 0
+    return fn () {    # closures capture their environment
+        n += 1
+        return n
+    }
+}
+```
+
+Arity is exact: calling with the wrong number of arguments is a runtime error.
+Functions without an explicit `return` return `nil`.
+
+## Operators
+
+Arithmetic: `+  -  *  /  %`  — `/` always produces a float; use `floor()`,
+`ceil()` or `round()` when you need an integer.
+
+Comparison: `==  !=  <  <=  >  >=` — equality is deep (lists and maps compare
+by contents). Order comparison works on numbers and strings.
+
+Logic: `and  or  not` (also spelled `&&  ||  !`).
+
+Membership: `x in list`, `sub in string`, `key in map`.
+
+Ranges: `a..b` builds `a, a+1, ..., b-1`. In a `for` loop a range is iterated
+lazily, so `for i in 0..1000000` never builds a list.
+
+Strings concatenate with `+`. Lists concatenate with `+`.
+
+## Collections
+
+### Lists
+
+```vix
+let l = [3, 1, 2]
+l[0]            # first
+l[-1]           # last
+l.push(4)       # append (also: push(l, 4))
+l.pop()         # remove and return the last item; pop(l, 0) removes by index
+l.insert(0, 9)  # insert at a position
+l.sort()        # in place, returns the list
+l.reverse()     # in place, returns the list
+l.contains(2)   # membership
+l.find(2)       # index or -1
+slice(l, 1, 3)  # sublist [start, end)
+len(l)
+```
+
+### Maps
+
+```vix
+let m = {name: "vixen", legs: 4}
+m.name          # dot access
+m["name"]       # index access (any value can be a key)
+m.tail = "long" # add or overwrite
+has(m, "legs")  # true
+del(m, "legs")  # remove a key
+keys(m)         # list of keys, in insertion order
+values(m)
+len(m)
+```
+
+### Strings
+
+```vix
+let s = "Hello, Fox"
+s.upper()  s.lower()  s.trim()
+s.split(",")                 # list of parts; split("") splits into characters
+s.contains("Fox")  s.find("Fox")   # index or -1
+s.starts("Hello")  s.ends("Fox")
+replace(s, "Fox", "World")
+slice(s, 0, 5)               # "Hello"
+s[0]  s[-1]                  # single characters
+join(["a", "b"], "-")        # "a-b"
+str(42)  int("42")  float("2.5")
+ord("A")  chr(65)
+```
+
+## Shell scripting
+
+```vix
+let r = run("ls -la")   # capture: r.code, r.out, r.err, r.ok
+exec("make build")      # stream to the terminal, return the exit code
+cd("/tmp")   pwd()
+env("PATH")             # read a variable (nil if unset)
+env("PATH", "default")  # with a fallback
+setenv("NAME", "value")
+sleep(0.5)              # seconds
+exit(3)                 # stop the script with an exit code
+```
+
+`run()` executes through `/bin/sh`, captures both output streams without
+deadlocking, and returns a map:
+
+```vix
+let r = run("git status")
+if r.ok {
+    print(r.out)
+} else {
+    eprint("git failed: " + r.err)
+    exit(r.code)
+}
+```
+
+## Files
+
+```vix
+read("file.txt")               # whole file as a string
+write_file("out.txt", data)    # create or truncate
+append_file("log.txt", line)
+exists(path)  is_file(path)  is_dir(path)
+ls(dir)                        # sorted list of names
+mkdir(path)
+rm(path)                       # files and empty directories
+move(a, b)  copy(a, b)
+```
+
+## Misc
+
+```vix
+time()                # seconds since the epoch, as a float
+date("%Y-%m-%d")      # formatted local time (strftime format)
+rand(10)              # random int in 0..9
+input("name? ")       # read a line from stdin (nil on EOF)
+type(x)  str(x)  repr(x)  int(x)  float(x)  bool(x)
+assert(cond, "message")   # runtime error when cond is falsy
+abs(n) floor(n) ceil(n) round(n) sqrt(n) pow(a, b) min(...) max(...)
+range(a) range(a, b) range(a, b, step)
+```
+
+## Errors
+
+Runtime and syntax errors print one line and stop the script with exit code 1:
+
+```
+vixen: script.vix:12: list index 5 out of range (length 3)
+```
+
+## Grammar sketch
+
+```
+program    := stmt*
+stmt       := let | fndecl | if | while | for | return | break | continue
+            | block | exprOrAssign
+let        := 'let' IDENT ('=' expr)?
+if         := 'if' expr block ('else' (block | if))?
+for        := 'for' IDENT (',' IDENT)? 'in' expr block
+block      := '{' stmt* '}'
+exprOrAssign := expr ('=' | '+=' | '-=' | '*=' | '/=' | '%=') expr
+expr       := or
+or         := and (('or' | '||') and)*
+and        := not (('and' | '&&') not)*
+not        := 'not' not | cmp
+cmp        := range (('==' | '!=' | '<' | '<=' | '>' | '>=' | 'in') range)*
+range      := add ('..' add)*
+add        := mul (('+' | '-') mul)*
+mul        := unary (('*' | '/' | '%') unary)*
+unary      := '-' unary | postfix
+postfix    := primary (call | index | '.' IDENT)*
+primary    := INT | FLOAT | STRING | IDENT | '(' expr ')' | '[' ... ']'
+            | '{' key ':' expr, ... '}' | 'fn' '(' params ')' block
+            | true | false | nil
+```
+
+Statements are separated by newlines (semicolons also work). Lines that end
+with an operator or a comma continue onto the next line.
