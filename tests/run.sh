@@ -33,6 +33,8 @@ print(l[2])' 2>&1 | grep -q "last item is l\[-1\]"
 ./vixen -e 'lets x = 1' 2>&1 | grep -q "did you mean the keyword 'let'"
 ./vixen -e 'print(1/0)' 2>&1 | grep -q "foxes never divide by zero"
 ./vixen -e 'print("a{print $1}b")' | grep -q "a{print \$1}b"
+./vixen -e 'let r = run("sh -c \"sleep 1 &\"")
+assert(r.code == 0)' 2>&1 | grep -q "still holds its output pipe"
 ./vixen -e 'print("hi {40+2}")' | grep -q "hi 42"
 ./vixen -e 'let p = run("seq 1 5") | run("tail -1") | int()
 assert(p == 5)'

@@ -256,6 +256,19 @@ if r.ok {
 }
 ```
 
+`run()` captures the command's stdout and waits until **every** process
+holding that pipe exits. A command that backgrounds children (`cmd &`) keeps
+`run()` waiting until those children exit — and a backgrounded job blocked on
+opening a fifo (`zenity ... < fifo &`) blocks forever, because the blocked
+open still holds the pipe. The fox tells you when this happens:
+
+```
+~^._.^~  the command exited, but a process it backgrounded still holds its output pipe
+```
+
+Send background jobs elsewhere (`cmd > /dev/null &`), or open fifos
+read-write first so their opens never block: `exec 3<>fifo`.
+
 ## Files
 
 ```vix

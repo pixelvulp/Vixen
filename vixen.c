@@ -2902,11 +2902,32 @@ static Value b_run(VM *vm, Value *args, int argc) {
     fds[1].fd = pe[0];
     fds[0].events = fds[1].events = POLLIN;
     int open_fds = 2;
+    int child_done = 0;
+    int child_st = 0;
+    int hinted = 0;
     while (open_fds > 0) {
-        int r = poll(fds, 2, -1);
+        int r = poll(fds, 2, 200);
         if (r < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (r == 0) {
+            /* Quiet pipes: check whether the command itself already exited.
+             * If it has while an output end is still open, something it
+             * backgrounded holds the pipe — run() would wait for it forever,
+             * so tell the fox user why. */
+            if (!child_done) {
+                pid_t w = waitpid(pid, &child_st, WNOHANG);
+                if (w == pid) child_done = 1;
+            }
+            if (child_done && !hinted) {
+                hinted = 1;
+                fprintf(stderr,
+                    "~^._.^~  the command exited, but a process it backgrounded still holds its output pipe\n"
+                    "~^._.^~  run() waits until every writer exits — send background jobs elsewhere:\n"
+                    "~^._.^~  cmd > /dev/null &   or, for fifos, open them read-write first: exec 3<>fifo\n");
+            }
+            continue;
         }
         for (int i = 0; i < 2; i++) {
             if (fds[i].fd < 0) continue;
@@ -2926,7 +2947,11 @@ static Value b_run(VM *vm, Value *args, int argc) {
     if (po[0] >= 0) close(po[0]);
     if (pe[0] >= 0) close(pe[0]);
     int st = 0;
-    waitpid(pid, &st, 0);
+    if (child_done) {
+        st = child_st;
+    } else {
+        waitpid(pid, &st, 0);
+    }
     int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     Map *m = map_new(vm);
     map_put(vm, m, vstr(vm, "code"), v_int(code));
