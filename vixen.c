@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VIX_VERSION "0.1.0"
+#define VIX_VERSION "0.2.0"
 #define ARENA_BLOCK (1 << 16)
 #define MAX_DEPTH 5000
 
@@ -74,6 +74,11 @@ struct VM {
     Value ret;
     jmp_buf jb;
     int jb_ok;
+    char hint[512];
+    int try_depth;
+    Map *imports;
+    char *istack[32];
+    int idepth;
 };
 
 typedef struct ArenaBlock {
@@ -117,14 +122,30 @@ static void die(const char *fmt, ...) {
     exit(70);
 }
 
+static void set_hint(VM *vm, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(vm->hint, sizeof vm->hint, fmt, ap);
+    va_end(ap);
+}
+
 static _Noreturn void vix_err(VM *vm, int line, const char *fmt, ...) {
     va_list ap;
+    if (vm->try_depth > 0) {
+        vm->hint[0] = 0;
+        if (vm->jb_ok) longjmp(vm->jb, 1);
+        exit(1);
+    }
     if (line <= 0) line = vm->line;
     fprintf(stderr, "vixen: %s:%d: ", vm->file ? vm->file : "<vixen>", line);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
+    if (vm->hint[0]) {
+        fprintf(stderr, "~^._.^~  %s\n", vm->hint);
+        vm->hint[0] = 0;
+    }
     if (vm->jb_ok) longjmp(vm->jb, 1);
     exit(1);
 }
@@ -415,17 +436,18 @@ VM *vm_new(void) {
     memset(vm, 0, sizeof(VM));
     vm->arena = xmalloc(sizeof(Arena));
     vm->globals = env_new(vm, NULL);
+    vm->imports = map_new(vm);
     return vm;
 }
 
 typedef enum {
-    T_EOF, T_NEWLINE, T_IDENT, T_INT, T_FLOAT, T_STRING,
+    T_EOF, T_NEWLINE, T_IDENT, T_INT, T_FLOAT, T_STRING, T_ISTRING,
     T_LET, T_FN, T_IF, T_ELSE, T_WHILE, T_FOR, T_IN, T_RETURN, T_BREAK, T_CONTINUE,
-    T_TRUE, T_FALSE, T_NIL, T_AND, T_OR, T_NOT,
+    T_TRUE, T_FALSE, T_NIL, T_AND, T_OR, T_NOT, T_IMPORT, T_AS,
     T_LP, T_RP, T_LB, T_RB, T_LC, T_RC, T_COMMA, T_SEMI, T_DOT, T_DOTDOT, T_COLON,
     T_ASSIGN, T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT,
     T_PLUSEQ, T_MINUSEQ, T_STAREQ, T_SLASHEQ, T_PERCENTEQ,
-    T_EQ, T_NEQ, T_LT, T_LE, T_GT, T_GE, T_BANG, T_ANDAND, T_OROR
+    T_EQ, T_NEQ, T_LT, T_LE, T_GT, T_GE, T_BANG, T_ANDAND, T_OROR, T_PIPE
 } TokType;
 
 typedef struct { TokType type; int line; long long i; double d; char *s; } Token;
@@ -437,6 +459,7 @@ static const struct { const char *w; TokType t; } KW[] = {
     {"while", T_WHILE}, {"for", T_FOR}, {"in", T_IN}, {"return", T_RETURN},
     {"break", T_BREAK}, {"continue", T_CONTINUE}, {"true", T_TRUE},
     {"false", T_FALSE}, {"nil", T_NIL}, {"and", T_AND}, {"or", T_OR}, {"not", T_NOT},
+    {"import", T_IMPORT}, {"as", T_AS},
     {NULL, T_EOF}
 };
 
@@ -513,6 +536,7 @@ static void lex(VM *vm, const char *src, Token **out, int *outn) {
             int ln = L.line;
             L.pos++;
             SB sb = {0};
+            int has_brace = 0;
             while (s[L.pos] && s[L.pos] != '"') {
                 char ch = s[L.pos];
                 if (ch == '\n') {
@@ -520,25 +544,20 @@ static void lex(VM *vm, const char *src, Token **out, int *outn) {
                     vix_err(vm, ln, "unterminated string");
                 }
                 if (ch == '\\') {
-                    L.pos++;
-                    char e = s[L.pos];
-                    switch (e) {
-                        case 'n': sb_addc(&sb, '\n'); break;
-                        case 't': sb_addc(&sb, '\t'); break;
-                        case 'r': sb_addc(&sb, '\r'); break;
-                        case '0': sb_addc(&sb, '\0'); break;
-                        case 'e': sb_addc(&sb, '\x1b'); break;
-                        case '\\': sb_addc(&sb, '\\'); break;
-                        case '"': sb_addc(&sb, '"'); break;
-                        case '\n': L.line++; break;
-                        case 0: sb_free(&sb); vix_err(vm, ln, "unterminated string"); break;
-                        default: sb_addc(&sb, e); break;
+                    char e = s[L.pos + 1];
+                    if (e == '\n') { L.line++; L.pos += 2; continue; }
+                    if (e == 0) {
+                        sb_free(&sb);
+                        vix_err(vm, ln, "unterminated string");
                     }
-                    L.pos++;
-                } else {
-                    sb_addc(&sb, ch);
-                    L.pos++;
+                    sb_addc(&sb, '\\');
+                    sb_addc(&sb, e);
+                    L.pos += 2;
+                    continue;
                 }
+                if (ch == '{') has_brace = 1;
+                sb_addc(&sb, ch);
+                L.pos++;
             }
             if (s[L.pos] != '"') {
                 sb_free(&sb);
@@ -547,7 +566,7 @@ static void lex(VM *vm, const char *src, Token **out, int *outn) {
             L.pos++;
             Str *st = str_new(vm, sb.b, (long)sb.n);
             sb_free(&sb);
-            emit_tok(&L, T_STRING, ln, 0, 0, st->chars);
+            emit_tok(&L, has_brace ? T_ISTRING : T_STRING, ln, 0, 0, st->chars);
             continue;
         }
         if (isalpha((unsigned char)c) || c == '_') {
@@ -574,6 +593,7 @@ static void lex(VM *vm, const char *src, Token **out, int *outn) {
         if (c == '%' && c1 == '=') { L.pos += 2; emit_tok(&L, T_PERCENTEQ, ln, 0, 0, NULL); continue; }
         if (c == '&' && c1 == '&') { L.pos += 2; emit_tok(&L, T_ANDAND, ln, 0, 0, NULL); continue; }
         if (c == '|' && c1 == '|') { L.pos += 2; emit_tok(&L, T_OROR, ln, 0, 0, NULL); continue; }
+        if (c == '|') { L.pos++; emit_tok(&L, T_PIPE, ln, 0, 0, NULL); continue; }
         switch (c) {
             case '(': L.pos++; emit_tok(&L, T_LP, ln, 0, 0, NULL); continue;
             case ')': L.pos++; emit_tok(&L, T_RP, ln, 0, 0, NULL); continue;
@@ -604,7 +624,7 @@ static void lex(VM *vm, const char *src, Token **out, int *outn) {
 
 enum {
     N_NOP, N_BLOCK, N_LET, N_FNDECL, N_IF, N_WHILE, N_FOR, N_RETURN, N_BREAK, N_CONTINUE,
-    N_EXPRSTMT, N_ASSIGN,
+    N_EXPRSTMT, N_ASSIGN, N_IMPORT,
     N_LIT, N_IDENT, N_LIST, N_MAP, N_BINOP, N_UNOP, N_CALL, N_INDEX, N_DOT, N_FN, N_RANGE
 };
 
@@ -632,6 +652,55 @@ typedef struct { VM *vm; Token *toks; int n, pos; } Parser;
 
 static Node *parse_block(Parser *p);
 static Node *parse_stmt(Parser *p);
+static Node *parse_interp(Parser *p, Token *tok);
+static int try_parse_expr(VM *vm, const char *src, Node **out);
+
+static Str *unescape_string(VM *vm, const char *raw, long len) {
+    SB sb = {0};
+    for (long i = 0; i < len; i++) {
+        char ch = raw[i];
+        if (ch == '\\' && i + 1 < len) {
+            char e = raw[i + 1];
+            switch (e) {
+                case 'n': sb_addc(&sb, '\n'); break;
+                case 't': sb_addc(&sb, '\t'); break;
+                case 'r': sb_addc(&sb, '\r'); break;
+                case '0': sb_addc(&sb, '\0'); break;
+                case 'e': sb_addc(&sb, '\x1b'); break;
+                case '\\': sb_addc(&sb, '\\'); break;
+                case '"': sb_addc(&sb, '"'); break;
+                case '{': sb_addc(&sb, '{'); break;
+                default: sb_addc(&sb, e); break;
+            }
+            i++;
+        } else {
+            sb_addc(&sb, ch);
+        }
+    }
+    Str *out = str_new(vm, sb.b, (long)sb.n);
+    sb_free(&sb);
+    return out;
+}
+
+static long match_brace(const char *s, long open) {
+    long depth = 0;
+    int in_str = 0;
+    for (long i = open; s[i]; i++) {
+        char c = s[i];
+        if (in_str) {
+            if (c == '\\') { if (s[i + 1]) i++; }
+            else if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') { in_str = 1; continue; }
+        if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) return i;
+        }
+    }
+    return -1;
+}
 
 static Token *pk(Parser *p) { return &p->toks[p->pos]; }
 static Token *pk2(Parser *p) {
@@ -676,6 +745,14 @@ static Token *expect(Parser *p, TokType t, const char *what) {
     return adv(p);
 }
 
+static Token *expect_hint(Parser *p, TokType t, const char *what, const char *hint) {
+    if (!at(p, t)) {
+        if (hint) set_hint(p->vm, "%s", hint);
+        vix_err(p->vm, pk(p)->line, "expected %s, got %s", what, tok_show(pk(p)));
+    }
+    return adv(p);
+}
+
 static Node *parse_expr(Parser *p);
 
 static Node *parse_primary(Parser *p) {
@@ -696,8 +773,12 @@ static Node *parse_primary(Parser *p) {
         case T_STRING: {
             adv(p);
             Node *n = nd(p->vm, N_LIT, t->line);
-            n->lit = vstr(p->vm, t->s);
+            n->lit = v_obj(V_STR, unescape_string(p->vm, t->s, (long)strlen(t->s)));
             return n;
+        }
+        case T_ISTRING: {
+            adv(p);
+            return parse_interp(p, t);
         }
         case T_TRUE: case T_FALSE: {
             adv(p);
@@ -755,7 +836,7 @@ static Node *parse_primary(Parser *p) {
                     if (kt->type == T_IDENT || kt->type == T_STRING) {
                         adv(p);
                         k = nd(p->vm, N_LIT, kt->line);
-                        k->lit = vstr(p->vm, kt->s);
+                        k->lit = v_obj(V_STR, unescape_string(p->vm, kt->s, (long)strlen(kt->s)));
                     } else if (kt->type == T_INT) {
                         adv(p);
                         k = nd(p->vm, N_LIT, kt->line);
@@ -764,7 +845,7 @@ static Node *parse_primary(Parser *p) {
                         vix_err(p->vm, kt->line, "expected map key, got %s", tok_show(kt));
                         k = NULL;
                     }
-                    expect(p, T_COLON, "':'");
+                    expect_hint(p, T_COLON, "':'", "map entries look like  key: value");
                     skip_nl(p);
                     Node *v = parse_expr(p);
                     kid(p->vm, n, k);
@@ -916,19 +997,33 @@ static Node *parse_range(Parser *p) {
     return e;
 }
 
+static Node *parse_pipe(Parser *p) {
+    Node *e = parse_range(p);
+    while (at(p, T_PIPE)) {
+        Token *t = adv(p);
+        skip_nl(p);
+        Node *b = nd(p->vm, N_BINOP, t->line);
+        b->op = T_PIPE;
+        kid(p->vm, b, e);
+        kid(p->vm, b, parse_range(p));
+        e = b;
+    }
+    return e;
+}
+
 static int is_cmp_tok(TokType t) {
     return t == T_EQ || t == T_NEQ || t == T_LT || t == T_LE || t == T_GT || t == T_GE || t == T_IN;
 }
 
 static Node *parse_cmp(Parser *p) {
-    Node *e = parse_range(p);
+    Node *e = parse_pipe(p);
     while (is_cmp_tok(pk(p)->type)) {
         Token *t = adv(p);
         skip_nl(p);
         Node *b = nd(p->vm, N_BINOP, t->line);
         b->op = t->type;
         kid(p->vm, b, e);
-        kid(p->vm, b, parse_range(p));
+        kid(p->vm, b, parse_pipe(p));
         e = b;
     }
     return e;
@@ -976,14 +1071,14 @@ static Node *parse_or(Parser *p) {
 static Node *parse_expr(Parser *p) { return parse_or(p); }
 
 static Node *parse_block(Parser *p) {
-    Token *t = expect(p, T_LC, "'{'");
+    Token *t = expect_hint(p, T_LC, "'{'", "a block opens with '{' and closes with '}' — check the line above");
     Node *b = nd(p->vm, N_BLOCK, t->line);
     skip_nl(p);
     while (!at(p, T_RC) && !at(p, T_EOF)) {
         kid(p->vm, b, parse_stmt(p));
         skip_nl(p);
     }
-    expect(p, T_RC, "'}'");
+    expect_hint(p, T_RC, "'}'", "a block opens with '{' and closes with '}' — check the line above");
     return b;
 }
 
@@ -1027,7 +1122,7 @@ static Node *parse_stmt(Parser *p) {
             return nd(p->vm, N_NOP, t->line);
         case T_LET: {
             adv(p);
-            Token *id = expect(p, T_IDENT, "variable name");
+            Token *id = expect_hint(p, T_IDENT, "variable name", "name the variable: let count = 0");
             Node *n = nd(p->vm, N_LET, id->line);
             n->name = id->s;
             skip_nl(p);
@@ -1070,13 +1165,13 @@ static Node *parse_stmt(Parser *p) {
         case T_FOR: {
             adv(p);
             Node *n = nd(p->vm, N_FOR, t->line);
-            Token *v1 = expect(p, T_IDENT, "loop variable");
+            Token *v1 = expect_hint(p, T_IDENT, "loop variable", "loops read: for item in things { ... }");
             n->name = v1->s;
             if (eat(p, T_COMMA)) {
                 Token *v2 = expect(p, T_IDENT, "second loop variable");
                 n->name2 = v2->s;
             }
-            expect(p, T_IN, "'in'");
+            expect_hint(p, T_IN, "'in'", "loops read: for item in things { ... }");
             skip_nl(p);
             kid(p->vm, n, parse_expr(p));
             skip_nl(p);
@@ -1099,6 +1194,16 @@ static Node *parse_stmt(Parser *p) {
             return nd(p->vm, N_CONTINUE, t->line);
         case T_LC:
             return parse_block(p);
+        case T_IMPORT: {
+            adv(p);
+            Node *n2 = nd(p->vm, N_IMPORT, t->line);
+            kid(p->vm, n2, parse_expr(p));
+            if (eat(p, T_AS)) {
+                Token *an = expect_hint(p, T_IDENT, "module name after 'as'", "import reads: import \"tools.vix\" as tools");
+                n2->name = an->s;
+            }
+            return n2;
+        }
         default:
             break;
     }
@@ -1108,6 +1213,7 @@ static Node *parse_stmt(Parser *p) {
         tt == T_SLASHEQ || tt == T_PERCENTEQ) {
         Token *op = adv(p);
         if (e->kind != N_IDENT && e->kind != N_INDEX && e->kind != N_DOT) {
+            set_hint(p->vm, "you can assign to a variable (x = 1), a list item (l[0] = 1) or a map field (m.key = 1)");
             vix_err(p->vm, op->line, "invalid assignment target");
         }
         skip_nl(p);
@@ -1137,6 +1243,128 @@ static Node *parse_program(VM *vm, const char *src) {
     return prog;
 }
 
+static int try_parse_expr(VM *vm, const char *src, Node **out) {
+    jmp_buf *saved = xmalloc(sizeof(jmp_buf));
+    memcpy(saved, vm->jb, sizeof(jmp_buf));
+    vm->try_depth++;
+    if (setjmp(vm->jb) != 0) {
+        memcpy(vm->jb, saved, sizeof(jmp_buf));
+        free(saved);
+        vm->try_depth--;
+        vm->jb_ok = 1;
+        return 0;
+    }
+    vm->jb_ok = 1;
+    Token *toks;
+    int n;
+    lex(vm, src, &toks, &n);
+    Parser p = {vm, toks, n, 0};
+    skip_nl(&p);
+    Node *e = parse_expr(&p);
+    skip_nl(&p);
+    int ok = at(&p, T_EOF);
+    memcpy(vm->jb, saved, sizeof(jmp_buf));
+    free(saved);
+    vm->try_depth--;
+    vm->jb_ok = 1;
+    if (ok) *out = e;
+    return ok;
+}
+
+static Node *parse_interp(Parser *p, Token *tok) {
+    VM *vm = p->vm;
+    const char *raw = tok->s;
+    long len = (long)strlen(raw);
+    Node *acc = NULL;
+    SB lit = {0};
+    long i = 0;
+    while (i < len) {
+        char c = raw[i];
+        if (c == '\\' && i + 1 < len) {
+            if (raw[i + 1] == '{') {
+                sb_addc(&lit, '{');
+                i += 2;
+                continue;
+            }
+            sb_addc(&lit, '\\');
+            sb_addc(&lit, raw[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (c == '{') {
+            long j = match_brace(raw, i);
+            int done = 0;
+            if (j > i + 1) {
+                long a = i + 1, b = j;
+                while (a < b && isspace((unsigned char)raw[a])) a++;
+                while (b > a && isspace((unsigned char)raw[b - 1])) b--;
+                if (b > a) {
+                    char *src = arena_alloc(vm->arena, (size_t)(b - a) + 1);
+                    memcpy(src, raw + a, (size_t)(b - a));
+                    src[b - a] = 0;
+                    Node *e = NULL;
+                    if (try_parse_expr(vm, src, &e)) {
+                        Node *call = nd(vm, N_CALL, tok->line);
+                        Node *callee = nd(vm, N_IDENT, tok->line);
+                        callee->name = "str";
+                        kid(vm, call, callee);
+                        kid(vm, call, e);
+                        e = call;
+                        if (acc == NULL) {
+                            Node *lnode = nd(vm, N_LIT, tok->line);
+                            lnode->lit = v_obj(V_STR, unescape_string(vm, lit.b ? lit.b : "", (long)lit.n));
+                            acc = lnode;
+                        } else if (lit.n > 0) {
+                            Node *lnode = nd(vm, N_LIT, tok->line);
+                            lnode->lit = v_obj(V_STR, unescape_string(vm, lit.b, (long)lit.n));
+                            Node *bo = nd(vm, N_BINOP, tok->line);
+                            bo->op = T_PLUS;
+                            kid(vm, bo, acc);
+                            kid(vm, bo, lnode);
+                            acc = bo;
+                        }
+                        lit.n = 0;
+                        if (lit.b) lit.b[0] = 0;
+                        if (acc == NULL) {
+                            acc = e;
+                        } else {
+                            Node *bo = nd(vm, N_BINOP, tok->line);
+                            bo->op = T_PLUS;
+                            kid(vm, bo, acc);
+                            kid(vm, bo, e);
+                            acc = bo;
+                        }
+                        i = j + 1;
+                        done = 1;
+                    }
+                }
+            }
+            if (!done) {
+                sb_addc(&lit, '{');
+                i++;
+            }
+            continue;
+        }
+        sb_addc(&lit, c);
+        i++;
+    }
+    if (lit.n > 0 || acc == NULL) {
+        Node *lnode = nd(vm, N_LIT, tok->line);
+        lnode->lit = v_obj(V_STR, unescape_string(vm, lit.b ? lit.b : "", (long)lit.n));
+        if (acc == NULL) {
+            acc = lnode;
+        } else {
+            Node *bo = nd(vm, N_BINOP, tok->line);
+            bo->op = T_PLUS;
+            kid(vm, bo, acc);
+            kid(vm, bo, lnode);
+            acc = bo;
+        }
+    }
+    sb_free(&lit);
+    return acc;
+}
+
 #include <limits.h>
 
 typedef enum { ES_OK, ES_RETURN, ES_BREAK, ES_CONTINUE } ES;
@@ -1147,6 +1375,13 @@ static long find_sub(const char *hay, long hlen, const char *ned, long nlen);
 static Value eval_node(VM *vm, Node *n, Env *env);
 static ES exec_node(VM *vm, Node *n, Env *env);
 static Value call_value(VM *vm, Value callee, Value *args, int argc);
+static Value eval_pipe(VM *vm, Value a, Node *right, Env *env);
+static Value pipe_input(VM *vm, Value a);
+static Value b_run(VM *vm, Value *args, int argc);
+static Value b_exec(VM *vm, Value *args, int argc);
+static void hint_name(VM *vm, const char *name, Env *env);
+static void hint_map_key(VM *vm, Map *m, const char *name);
+static int edit_distance(const char *a, const char *b);
 
 static Value binop(VM *vm, int op, Value a, Value b, int line);
 
@@ -1213,6 +1448,8 @@ static Value binop(VM *vm, int op, Value a, Value b, int line) {
             for (long i = 0; i < y->count; i++) list_push(vm, l, y->items[i]);
             return v_obj(V_LIST, l);
         }
+        if ((a.t == V_STR && is_num(b)) || (is_num(a) && b.t == V_STR))
+            set_hint(vm, "to join text and numbers, convert first: \"n = \" + str(n)");
         vix_err(vm, line, "cannot add %s and %s (use str() to convert)", vtype_name(a.t), vtype_name(b.t));
     }
     if (op == T_LT || op == T_LE || op == T_GT || op == T_GE) {
@@ -1242,7 +1479,7 @@ static Value binop(VM *vm, int op, Value a, Value b, int line) {
                 case T_GE: return v_bool(x >= y);
             }
         }
-        vix_err(vm, line, "cannot compare %s and %s with an ordering operator", vtype_name(a.t), vtype_name(b.t));
+        vix_err(vm, line, "cannot compare %s and %s with an ordering operator — compare values of the same type", vtype_name(a.t), vtype_name(b.t));
     }
     if (is_num(a) && is_num(b)) {
         switch (op) {
@@ -1258,12 +1495,18 @@ static Value binop(VM *vm, int op, Value a, Value b, int line) {
                 return v_float(as_double(a) * as_double(b));
             case T_SLASH: {
                 double d = as_double(b);
-                if (d == 0.0) vix_err(vm, line, "division by zero");
+                if (d == 0.0) {
+                    set_hint(vm, "check the denominator — foxes never divide by zero");
+                    vix_err(vm, line, "division by zero");
+                }
                 return v_float(as_double(a) / d);
             }
             case T_PERCENT:
                 if (a.t == V_INT && b.t == V_INT) {
-                    if (b.as.i == 0) vix_err(vm, line, "division by zero");
+                    if (b.as.i == 0) {
+                        set_hint(vm, "check the denominator — foxes never divide by zero");
+                        vix_err(vm, line, "division by zero");
+                    }
                     return v_int(a.as.i % b.as.i);
                 }
                 return v_float(fmod(as_double(a), as_double(b)));
@@ -1304,7 +1547,10 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
         case N_LIT: return n->lit;
         case N_IDENT: {
             Value *slot = env_find(env, n->name);
-            if (!slot) vix_err(vm, n->line, "undefined variable '%s' (declare it with: let %s = ...)", n->name, n->name);
+            if (!slot) {
+                hint_name(vm, n->name, env);
+                vix_err(vm, n->line, "undefined variable '%s' (declare it with: let %s = ...)", n->name, n->name);
+            }
             return *slot;
         }
         case N_LIST: {
@@ -1363,6 +1609,7 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
             Value a = eval_node(vm, K(n, 0), env);
             if (op == T_AND && !truthy(a)) return v_bool(0);
             if (op == T_OR && truthy(a)) return v_bool(1);
+            if (op == T_PIPE) return eval_pipe(vm, a, K(n, 1), env);
             Value b = eval_node(vm, K(n, 1), env);
             return binop(vm, op, a, b, n->line);
         }
@@ -1374,8 +1621,11 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                 List *l = as_list(obj);
                 long long i = idx.as.i;
                 if (i < 0) i += l->count;
-                if (i < 0 || i >= l->count)
+                if (i < 0 || i >= l->count) {
+                    if (i == l->count) set_hint(vm, "lists start at 0 — the last item is l[-1]");
+                    else set_hint(vm, "valid indexes are 0..%ld and -1..-%ld", l->count - 1, l->count);
                     vix_err(vm, n->line, "list index %lld out of range (length %ld)", idx.as.i, l->count);
+                }
                 return l->items[i];
             }
             if (obj.t == V_STR) {
@@ -1383,8 +1633,10 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                 Str *s = as_str(obj);
                 long long i = idx.as.i;
                 if (i < 0) i += s->len;
-                if (i < 0 || i >= s->len)
+                if (i < 0 || i >= s->len) {
+                    if (i == s->len) set_hint(vm, "strings start at 0 — the last character is s[-1]");
                     vix_err(vm, n->line, "string index %lld out of range (length %ld)", idx.as.i, s->len);
+                }
                 return vstrn(vm, s->chars + i, 1);
             }
             if (obj.t == V_MAP) {
@@ -1414,8 +1666,12 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                     nb->method = 1;
                     return v_obj(V_BOUND, nb);
                 }
-                if (obj.t == V_MAP)
+                if (obj.t == V_MAP) {
+                    hint_map_key(vm, as_map(obj), n->name);
                     vix_err(vm, n->line, "map has no field '%s'", n->name);
+                }
+                hint_name(vm, n->name, vm->globals);
+                vix_err(vm, n->line, "value of type %s has no method '%s'", vtype_name(obj.t), n->name);
             }
             vix_err(vm, n->line, "value of type %s has no field or method '%s'", vtype_name(obj.t), n->name);
         }
@@ -1527,8 +1783,208 @@ static Value call_value(VM *vm, Value callee, Value *args, int argc) {
         }
         return v_nil();
     }
+    if (callee.t == V_NIL) set_hint(vm, "nil can't be called — maybe the function forgot its return");
+    else if (callee.t == V_STR) set_hint(vm, "strings can't be called — for shell commands use run(\"...\")");
+    else if (callee.t == V_INT || callee.t == V_FLOAT) set_hint(vm, "numbers can't be called — did you mean to compare with == ?");
     vix_err(vm, vm->line, "%s is not callable", vtype_name(callee.t));
     return v_nil();
+}
+
+static Value pipe_input(VM *vm, Value a) {
+    if (a.t == V_STR) return a;
+    if (a.t == V_MAP) {
+        Value *out = map_find(as_map(a), vstr(vm, "out"), 0);
+        if (out && out->t == V_STR) return *out;
+    }
+    vix_err(vm, vm->line, "pipes carry text — pipe r.out from a run() result, not a %s", vtype_name(a.t));
+    return v_nil();
+}
+
+static Value eval_pipe(VM *vm, Value a, Node *right, Env *env) {
+    if (a.t == V_MAP) {
+        Value *out = map_find(as_map(a), vstr(vm, "out"), 0);
+        if (out) a = *out;
+    }
+    if (right->kind == N_CALL && K(right, 0)->kind == N_IDENT) {
+        const char *nm = K(right, 0)->name;
+        Value *cand = env_find(env, nm);
+        if (cand && cand->t == V_BOUND) {
+            Bound *b = as_bound(*cand);
+            if (b->fn == b_run || b->fn == b_exec) {
+                int argc = right->nkids - 1;
+                Value *args = arena_alloc(vm->arena, (size_t)(argc + 1) * sizeof(Value));
+                for (int i = 0; i < argc; i++) args[i] = eval_node(vm, K(right, i + 1), env);
+                args[argc] = pipe_input(vm, a);
+                vm->line = right->line;
+                return b->fn(vm, args, argc + 1);
+            }
+        }
+        if (cand) {
+            int argc = right->nkids - 1;
+            Value *args = arena_alloc(vm->arena, (size_t)(argc + 1) * sizeof(Value));
+            args[0] = a;
+            for (int i = 0; i < argc; i++) args[i + 1] = eval_node(vm, K(right, i + 1), env);
+            vm->line = right->line;
+            return call_value(vm, *cand, args, argc + 1);
+        }
+        hint_name(vm, nm, env);
+        vix_err(vm, right->line, "undefined variable '%s'", nm);
+    }
+    Value f = eval_node(vm, right, env);
+    if (f.t != V_FN && f.t != V_BOUND)
+        vix_err(vm, right->line, "the right side of '|' must be a function or command call, got %s", vtype_name(f.t));
+    return call_value(vm, f, &a, 1);
+}
+
+static int edit_distance(const char *a, const char *b) {
+    int la = (int)strlen(a), lb = (int)strlen(b);
+    if (la == 0 || lb == 0) return la + lb;
+    if (la > 31 || lb > 31) return strcmp(a, b) == 0 ? 0 : 99;
+    if (la - lb > 3 || lb - la > 3) return 99;
+    int dp[32][32];
+    for (int i = 0; i <= la; i++) dp[i][0] = i;
+    for (int j = 0; j <= lb; j++) dp[0][j] = j;
+    for (int i = 1; i <= la; i++) {
+        for (int j = 1; j <= lb; j++) {
+            int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            int m = dp[i - 1][j] + 1;
+            if (dp[i][j - 1] + 1 < m) m = dp[i][j - 1] + 1;
+            if (dp[i - 1][j - 1] + cost < m) m = dp[i - 1][j - 1] + cost;
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] &&
+                dp[i - 2][j - 2] + 1 < m)
+                m = dp[i - 2][j - 2] + 1;
+            dp[i][j] = m;
+        }
+    }
+    return dp[la][lb];
+}
+
+static void hint_name(VM *vm, const char *name, Env *env) {
+    char best[64] = {0};
+    int bestd = 99;
+    char bestkw[16] = {0};
+    int bestkwd = 99;
+    for (Env *e = env; e; e = e->parent) {
+        Map *m = &e->vars;
+        for (long i = 0; i < m->count; i++) {
+            if (m->entries[i].k.t != V_STR) continue;
+            const char *ks = as_str(m->entries[i].k)->chars;
+            int d = edit_distance(name, ks);
+            if (d < bestd) {
+                bestd = d;
+                snprintf(best, sizeof best, "%s", ks);
+            }
+        }
+    }
+    for (int i = 0; KW[i].w; i++) {
+        int d = edit_distance(name, KW[i].w);
+        if (d < bestkwd) {
+            bestkwd = d;
+            snprintf(bestkw, sizeof bestkw, "%s", KW[i].w);
+        }
+    }
+    if (bestkw[0] && bestkwd <= 2 && bestkwd < bestd) {
+        set_hint(vm, "did you mean the keyword '%s'?", bestkw);
+    } else if (best[0] && bestd <= 3 && bestd <= 2 + (int)strlen(name) / 4) {
+        set_hint(vm, "did you mean '%s'?", best);
+    }
+}
+
+static void hint_map_key(VM *vm, Map *m, const char *name) {
+    char best[64] = {0};
+    int bestd = 99;
+    SB all = {0};
+    int count = 0;
+    for (long i = 0; i < m->count && count < 8; i++) {
+        if (m->entries[i].k.t != V_STR) continue;
+        const char *ks = as_str(m->entries[i].k)->chars;
+        int d = edit_distance(name, ks);
+        if (d < bestd) {
+            bestd = d;
+            snprintf(best, sizeof best, "%s", ks);
+        }
+        if (count) sb_add(&all, ", ");
+        sb_add(&all, ks);
+        count++;
+    }
+    if (best[0] && bestd <= 3 && bestd <= 2 + (int)strlen(name) / 4)
+        set_hint(vm, "did you mean '%s'?", best);
+    else if (count)
+        set_hint(vm, "this map has: %s", all.b ? all.b : "");
+    sb_free(&all);
+}
+
+static char *arena_strdup(VM *vm, const char *s) {
+    size_t n = strlen(s);
+    char *out = arena_alloc(vm->arena, n + 1);
+    memcpy(out, s, n + 1);
+    return out;
+}
+
+static char *read_file_into(VM *vm, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        set_hint(vm, "check the path — imports are relative to the importing script's folder");
+        vix_err(vm, vm->line, "import: cannot open '%s': %s", path, strerror(errno));
+    }
+    SB sb = {0};
+    char buf[65536];
+    size_t k;
+    while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_addn(&sb, buf, k);
+    fclose(f);
+    char *out = arena_alloc(vm->arena, sb.n + 1);
+    if (sb.n) memcpy(out, sb.b, sb.n);
+    out[sb.n] = 0;
+    sb_free(&sb);
+    return out;
+}
+
+static char *import_resolve(VM *vm, const char *path) {
+    if (path[0] == '/') {
+        if (access(path, R_OK) == 0) return arena_strdup(vm, path);
+        set_hint(vm, "check the path — imports are relative to the importing script's folder");
+        vix_err(vm, vm->line, "import: cannot find '%s'", path);
+    }
+    const char *f = vm->file;
+    if (f && strcmp(f, "<repl>") != 0 && strcmp(f, "-e") != 0) {
+        const char *slash = strrchr(f, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - f);
+            char *p = arena_alloc(vm->arena, dlen + strlen(path) + 2);
+            memcpy(p, f, dlen);
+            p[dlen] = '/';
+            strcpy(p + dlen + 1, path);
+            if (access(p, R_OK) == 0) return p;
+        }
+    }
+    if (access(path, R_OK) == 0) return arena_strdup(vm, path);
+    char cwd[4096];
+    if (getcwd(cwd, sizeof cwd)) {
+        char *p = arena_alloc(vm->arena, strlen(cwd) + strlen(path) + 2);
+        strcpy(p, cwd);
+        strcat(p, "/");
+        strcat(p, path);
+        if (access(p, R_OK) == 0) return p;
+    }
+    set_hint(vm, "check the path — imports are relative to the importing script's folder");
+    vix_err(vm, vm->line, "import: cannot find '%s'", path);
+}
+
+static char *import_stem(const char *path) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char *dot = strrchr(base, '.');
+    size_t n = dot && dot != base ? (size_t)(dot - base) : strlen(base);
+    char *out = xmalloc(n + 3);
+    size_t j = 0;
+    if (isdigit((unsigned char)base[0])) out[j++] = '_';
+    for (size_t i = 0; i < n; i++) {
+        char c = base[i];
+        out[j++] = (isalnum((unsigned char)c) || c == '_') ? c : '_';
+    }
+    out[j] = 0;
+    if (j == 0) { out[0] = 'm'; out[1] = '_'; out[2] = 0; }
+    return out;
 }
 
 static ES exec_node(VM *vm, Node *n, Env *env) {
@@ -1648,6 +2104,44 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
             return ES_BREAK;
         case N_CONTINUE:
             return ES_CONTINUE;
+        case N_IMPORT: {
+            Value pv = eval_node(vm, K(n, 0), env);
+            if (pv.t != V_STR) {
+                set_hint(vm, "import reads: import \"tools.vix\" as tools");
+                vix_err(vm, n->line, "import expects a string path, got %s", vtype_name(pv.t));
+            }
+            char *resolved = import_resolve(vm, as_str(pv)->chars);
+            Value *cached = map_find(vm->imports, vstr(vm, resolved), 0);
+            Value exports;
+            if (cached) {
+                exports = *cached;
+            } else {
+                for (int i = 0; i < vm->idepth; i++) {
+                    if (strcmp(vm->istack[i], resolved) == 0)
+                        vix_err(vm, n->line, "circular import of '%s'", resolved);
+                }
+                if (vm->idepth >= 32) vix_err(vm, n->line, "imports nested too deeply");
+                char *src = read_file_into(vm, resolved);
+                vm->istack[vm->idepth++] = resolved;
+                const char *savefile = vm->file;
+                int saveline = vm->line;
+                vm->file = resolved;
+                Node *prog = parse_program(vm, src);
+                Env *menv = env_new(vm, vm->globals);
+                for (int i = 0; i < prog->nkids; i++) {
+                    ES st = exec_node(vm, K(prog, i), menv);
+                    if (st != ES_OK) break;
+                }
+                vm->file = savefile;
+                vm->line = saveline;
+                vm->idepth--;
+                exports = v_obj(V_MAP, &menv->vars);
+                map_put(vm, vm->imports, vstr(vm, resolved), exports);
+            }
+            const char *name = n->name ? n->name : import_stem(resolved);
+            env_define(vm, env, name, exports);
+            return ES_OK;
+        }
         case N_EXPRSTMT:
         case N_ASSIGN:
             eval_node(vm, n, env);
@@ -2363,15 +2857,30 @@ static Value b_copy(VM *vm, Value *args, int argc) {
     return v_nil();
 }
 
+static FILE *make_input_file(VM *vm, Value *args, const char *who) {
+    Str *inp = arg_str(vm, args, who, 1);
+    FILE *tf = tmpfile();
+    if (!tf) vix_err(vm, vm->line, "%s: cannot create temp file: %s", who, strerror(errno));
+    if (inp->len) fwrite(inp->chars, 1, (size_t)inp->len, tf);
+    fflush(tf);
+    rewind(tf);
+    return tf;
+}
+
 static Value b_run(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "run");
+    need_args(vm, argc, 1, 2, "run");
     Str *cmd = arg_str(vm, args, "run", 0);
+    FILE *tf = argc == 2 ? make_input_file(vm, args, "run") : NULL;
     int po[2], pe[2];
     if (pipe(po) != 0 || pipe(pe) != 0)
         vix_err(vm, vm->line, "run: pipe failed: %s", strerror(errno));
     pid_t pid = fork();
     if (pid < 0) vix_err(vm, vm->line, "run: fork failed: %s", strerror(errno));
     if (pid == 0) {
+        if (tf) {
+            dup2(fileno(tf), 0);
+            fclose(tf);
+        }
         dup2(po[1], 1);
         dup2(pe[1], 2);
         close(po[0]); close(po[1]);
@@ -2380,6 +2889,7 @@ static Value b_run(VM *vm, Value *args, int argc) {
         execl("/bin/sh", "sh", "-c", cmd->chars, (char*)NULL);
         _exit(127);
     }
+    if (tf) fclose(tf);
     close(po[1]);
     close(pe[1]);
     SB out = {0}, err = {0};
@@ -2425,11 +2935,27 @@ static Value b_run(VM *vm, Value *args, int argc) {
 }
 
 static Value b_exec(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "exec");
+    need_args(vm, argc, 1, 2, "exec");
     Str *cmd = arg_str(vm, args, "exec", 0);
+    FILE *tf = argc == 2 ? make_input_file(vm, args, "exec") : NULL;
     fflush(stdout);
-    int st = system(cmd->chars);
-    if (st == -1) vix_err(vm, vm->line, "exec: failed to run '%s'", cmd->chars);
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (tf) fclose(tf);
+        vix_err(vm, vm->line, "exec: fork failed: %s", strerror(errno));
+    }
+    if (pid == 0) {
+        if (tf) {
+            dup2(fileno(tf), 0);
+            fclose(tf);
+        }
+        signal(SIGPIPE, SIG_DFL);
+        execl("/bin/sh", "sh", "-c", cmd->chars, (char*)NULL);
+        _exit(127);
+    }
+    if (tf) fclose(tf);
+    int st = 0;
+    waitpid(pid, &st, 0);
     if (WIFEXITED(st)) return v_int(WEXITSTATUS(st));
     if (WIFSIGNALED(st)) return v_int(128 + WTERMSIG(st));
     return v_int(-1);
@@ -2707,6 +3233,7 @@ static char *read_file_or_die(const char *path, long *outlen) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "vixen: cannot open '%s': %s\n", path, strerror(errno));
+        fprintf(stderr, "~^._.^~  check the path — scripts usually end in .vix\n");
         exit(2);
     }
     SB sb = {0};
@@ -2718,7 +3245,14 @@ static char *read_file_or_die(const char *path, long *outlen) {
     return sb.b;
 }
 
-static void usage(FILE *out) {
+static void usage(FILE *out, int friendly) {
+    if (friendly) {
+        fputs(
+            "   /\\_/\\\n"
+            "  ( o.o )  Vixen got lost — here's what it knows:\n"
+            "\n",
+            out);
+    }
     fputs(
         "Vixen " VIX_VERSION " — a friendly fox of a scripting language\n"
         "\n"
@@ -2746,7 +3280,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!file && !eval_code) {
             if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-                usage(stdout);
+                usage(stdout, 0);
                 return 0;
             }
             if (strcmp(argv[i], "--version") == 0) {
@@ -2756,6 +3290,7 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "-e") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "vixen: -e needs a piece of code\n");
+                    usage(stderr, 1);
                     return 2;
                 }
                 eval_code = argv[++i];
@@ -2763,7 +3298,7 @@ int main(int argc, char **argv) {
             }
             if (argv[i][0] == '-' && argv[i][1]) {
                 fprintf(stderr, "vixen: unknown option '%s'\n", argv[i]);
-                usage(stderr);
+                usage(stderr, 1);
                 return 2;
             }
         }

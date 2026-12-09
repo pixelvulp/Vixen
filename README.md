@@ -33,8 +33,11 @@ print("created " + out)
 - **Easy to learn** — a handful of concepts: variables, functions, lists, maps,
   loops. If you know any language, you know Vixen in ten minutes.
 - **Built for the shell** — `run("cmd")` captures output and exit codes,
-  `exec("cmd")` streams them, and `args`, `cd`, `env`, `pwd` make scripts feel
-  native. A `#!/usr/bin/env vixen` shebang makes any script executable.
+  `exec("cmd")` streams them, and shell pipelines are one `|` away:
+  `run("ps") | run("grep fox")`. A `#!/usr/bin/env vixen` shebang makes any
+  script executable.
+- **Helpful when you slip** — errors come with a fox and a hint:
+  `~^._.^~  did you mean 'name'?`
 - **Truly independent** — the whole interpreter is **one dependency-free C
   file** (`vixen.c`). No Python, no Node, no libraries, no package manager.
   A single `cc` command builds it anywhere.
@@ -112,9 +115,17 @@ let r = run("ls -la")        # {code: 0, out: "...", err: "...", ok: true}
 if not r.ok { eprint(r.err) }
 
 exec("make build")           # streams output, returns the exit code
+run("ps") | run("grep fox")  # real pipelines — stdin is wired up for you
 cd("/tmp")
 env("HOME")                  # read the environment
 setenv("EDITOR", "vixen")
+```
+
+And when something goes wrong, Vixen doesn't just complain — it helps:
+
+```text
+vixen: backup.vix:5: undefined variable 'nmae' (declare it with: let nmae = ...)
+~^._.^~  did you mean 'name'?
 ```
 
 ## Documentation
@@ -134,8 +145,10 @@ docs/REFERENCE.md  language reference
 
 ## Status
 
-Vixen is a v0.1 language: small, solid, and complete for scripting work.
-Roadmap ideas: string interpolation, modules, pipeline sugar (`run("ps") | run("grep fox")`).
+Vixen is a v0.2 language: small, solid, and complete for scripting work.
+It already has string interpolation (`"hi {name}"`), pipes
+(`run("ps") | run("grep fox")`), and modules (`import "tools.vix" as tools`).
+Roadmap ideas: richer module metadata, pipeline sugar for lists.
 
 ## License
 

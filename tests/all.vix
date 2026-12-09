@@ -196,4 +196,47 @@ rm(dir + "/a.txt")
 rm(dir)
 assert(not exists(dir))
 
+# string interpolation
+let who = "fox"
+assert("hello {who}" == "hello fox")
+assert("{1 + 2} = three" == "3 = three")
+assert("n={5 * 2}!" == "n=10!")
+assert("\{who}" == "{" + "who}")
+assert("literal \{who} stays".len() == 19)
+assert("awk '{print $1}'" == "awk '{print $1}'")
+assert("not an expr: {this is not (code}" == "not an expr: {this is not (code}")
+let nested = {deep: {value: 7}}
+assert("found {nested.deep.value}" == "found 7")
+assert("{who}{who}" == "foxfox")
+assert("empty { } stays" == "empty { } stays")
+
+# pipes
+assert("42" | int() == 42)
+assert([3, 1, 2] | sort() == [1, 2, 3])
+assert("  hi  " | trim() == "hi")
+fn double(x) { return x * 2 }
+assert(21 | double() == 42)
+fn addn(a, b) { return a + b }
+assert(40 | addn(2) == 42)
+let sorted = run("printf \"b\\na\\n\"") | run("sort")
+assert(sorted.out == "a\nb\n" and sorted.ok)
+let chained = run("seq 1 5") | run("tail -1") | int()
+assert(chained == 5)
+assert(run("cat", "meow").out == "meow")
+assert(exec("head -1", "line1\nline2\n") == 0)
+assert("text" | upper() == "TEXT")
+
+# modules
+let modpath = "/tmp/vixen_mod_" + str(int(time() * 1000)) + "_" + str(rand(100000)) + ".vix"
+write_file(modpath, "let magic = 42\nfn triple(x) { return x * 3 }\n")
+import modpath as mod
+assert(mod.magic == 42)
+assert(mod.triple(3) == 9)
+let stempath = "/tmp/vixen_stem_" + str(rand(100000)) + ".vix"
+write_file(stempath, "let x = 7\n")
+import stempath as named
+assert(named.x == 7)
+rm(modpath)
+rm(stempath)
+
 print("all tests passed")

@@ -150,25 +150,75 @@ len(m)
 
 ### Strings
 
+Strings are immutable UTF-8 text. Escapes: `\n \t \r \0 \e \\ \"` and `\{`
+for a literal brace. A trailing `\` before a line break continues the string
+on the next line.
+
 ```vix
 let s = "Hello, Fox"
-s.upper()  s.lower()  s.trim()
-s.split(",")                 # list of parts; split("") splits into characters
-s.contains("Fox")  s.find("Fox")   # index or -1
+s.upper()  s.lower()  s.trim()          # trim() also takes a charset: s.trim("\n\t")
+s.split(",")                            # list of parts; split("") splits into characters
+s.contains("Fox")  s.find("Fox")        # index or -1
 s.starts("Hello")  s.ends("Fox")
 replace(s, "Fox", "World")
-slice(s, 0, 5)               # "Hello"
-s[0]  s[-1]                  # single characters
-join(["a", "b"], "-")        # "a-b"
+slice(s, 0, 5)                          # "Hello"
+s[0]  s[-1]                             # single characters
+join(["a", "b"], "-")                   # "a-b"
 str(42)  int("42")  float("2.5")
 ord("A")  chr(65)
 ```
+
+### Interpolation
+
+`{expression}` inside a string is evaluated and inserted as text:
+
+```vix
+let name = "Fox"
+let n = 3
+"hello {name}, you have {n} tails"      # "hello Fox, you have 3 tails"
+"{n * 2}"                               # "6"
+```
+
+Braces that do not contain a valid Vixen expression stay as written, so shell
+fragments survive: `"awk '{print $1}'"`. Force a literal brace with `\{`.
+
+## Pipes
+
+`x | f(...)` feeds `x` into a function or command — read it as "then":
+
+```vix
+"42" | int()                            # int("42")
+[3, 1, 2] | sort() | reverse()          # [3, 2, 1]
+40 | addn(2)                            # addn(40, 2)
+
+run("ps aux") | run("grep fox")         # shell pipelines, with stdin wired up
+run("seq 1 100") | run("tail -3") | int()
+```
+
+Piping a `run()` result carries its `out` text. Piping into `run`/`exec` feeds
+that text to the command's stdin; piping into anything else calls it with the
+text as the first argument.
+
+## Modules
+
+`import` runs another `.vix` file and binds its top-level names as a map:
+
+```vix
+import "tools.vix"              # becomes: tools.fish(), tools.count, ...
+import "lib/math.vix" as m      # choose the name with `as`
+let d = tools.distance(1, 2)
+```
+
+Paths are relative to the importing script's folder. Modules are cached, so
+importing the same file twice runs it once, and circular imports are an error.
 
 ## Shell scripting
 
 ```vix
 let r = run("ls -la")   # capture: r.code, r.out, r.err, r.ok
 exec("make build")      # stream to the terminal, return the exit code
+run("sort", text)       # feed `text` to the command's stdin
+exec("grep vix", text)  # same for exec
 cd("/tmp")   pwd()
 env("PATH")             # read a variable (nil if unset)
 env("PATH", "default")  # with a fallback
@@ -224,28 +274,42 @@ Runtime and syntax errors print one line and stop the script with exit code 1:
 vixen: script.vix:12: list index 5 out of range (length 3)
 ```
 
+When Vixen has an idea what went wrong, a fox chimes in underneath with a
+helpful hint:
+
+```
+vixen: script.vix:3: undefined variable 'nmae' (declare it with: let nmae = ...)
+~^._.^~  did you mean 'name'?
+```
+
+Hints cover misspelled variables, functions and keywords (typo-tolerant, even
+swapped letters), wrong map fields, out-of-range indexes, division by zero,
+joining text and numbers, calling the wrong thing, and more.
+
 ## Grammar sketch
 
 ```
 program    := stmt*
-stmt       := let | fndecl | if | while | for | return | break | continue
+stmt       := let | fndecl | if | while | for | return | break | continue | import
             | block | exprOrAssign
 let        := 'let' IDENT ('=' expr)?
 if         := 'if' expr block ('else' (block | if))?
 for        := 'for' IDENT (',' IDENT)? 'in' expr block
+import     := 'import' expr ('as' IDENT)?
 block      := '{' stmt* '}'
 exprOrAssign := expr ('=' | '+=' | '-=' | '*=' | '/=' | '%=') expr
 expr       := or
 or         := and (('or' | '||') and)*
 and        := not (('and' | '&&') not)*
 not        := 'not' not | cmp
-cmp        := range (('==' | '!=' | '<' | '<=' | '>' | '>=' | 'in') range)*
+cmp        := pipe (('==' | '!=' | '<' | '<=' | '>' | '>=' | 'in') pipe)*
+pipe       := range ('|' range)*
 range      := add ('..' add)*
 add        := mul (('+' | '-') mul)*
 mul        := unary (('*' | '/' | '%') unary)*
 unary      := '-' unary | postfix
 postfix    := primary (call | index | '.' IDENT)*
-primary    := INT | FLOAT | STRING | IDENT | '(' expr ')' | '[' ... ']'
+primary    := INT | FLOAT | STRING | ISTRING | IDENT | '(' expr ')' | '[' ... ']'
             | '{' key ':' expr, ... '}' | 'fn' '(' params ')' block
             | true | false | nil
 ```
