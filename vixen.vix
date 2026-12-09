@@ -95,6 +95,80 @@ fn find_sub(hay, ned) {
     return -1
 }
 
+fn edit_distance(a, b) {
+    let la = len(a)
+    let lb = len(b)
+    let d = []
+    let i = 0
+    while i <= la {
+        let row = []
+        let j = 0
+        while j <= lb {
+            push(row, 0)
+            j += 1
+        }
+        push(d, row)
+        i += 1
+    }
+    i = 0
+    while i <= la {
+        d[i][0] = i
+        i += 1
+    }
+    let j = 0
+    while j <= lb {
+        d[0][j] = j
+        j += 1
+    }
+    i = 1
+    while i <= la {
+        j = 1
+        while j <= lb {
+            let cost = 1
+            if a[i - 1] == b[j - 1] { cost = 0 }
+            let best = d[i - 1][j] + 1
+            if d[i][j - 1] + 1 < best { best = d[i][j - 1] + 1 }
+            if d[i - 1][j - 1] + cost < best { best = d[i - 1][j - 1] + cost }
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1] {
+                if d[i - 2][j - 2] + 1 < best { best = d[i - 2][j - 2] + 1 }
+            }
+            d[i][j] = best
+            j += 1
+        }
+        i += 1
+    }
+    return d[la][lb]
+}
+
+fn did_you_mean(name, candidates) {
+    let best = nil
+    let best_d = 999999
+    for c in candidates {
+        if c == name { continue }
+        let dist = edit_distance(name, c)
+        if dist < best_d {
+            best_d = dist
+            best = c
+        }
+    }
+    if best != nil and best_d <= 2 { return best }
+    return nil
+}
+
+fn fox_hint(msg) {
+    eprint("~^._.^~  " + msg)
+}
+
+fn fox_err(msg) {
+    eprint("vixen: " + CUR_FILE + ":" + str(CUR_LINE) + ": " + msg)
+}
+
+fn fox_die_hint(msg, hint) {
+    fox_err(msg)
+    fox_hint(hint)
+    exit(1)
+}
+
 fn match_brace(s, open) {
     let depth = 0
     let in_str = false
@@ -994,7 +1068,22 @@ fn env_get(env, name, line) {
         e = e.parent
     }
     CUR_LINE = line
-    die("undefined variable '" + name + "'")
+    let cands = []
+    e = env
+    while e != nil {
+        for k, v in e.vars { push(cands, k) }
+        e = e.parent
+    }
+    for kw in KEYWORDS { push(cands, kw) }
+    let alt = did_you_mean(name, cands)
+    if alt != nil {
+        let msg = "undefined variable '" + name + "' (declare it with: let " + name + " = ...)"
+        if alt in KEYWORDS {
+            fox_die_hint(msg, "did you mean the keyword '" + alt + "'?")
+        }
+        fox_die_hint(msg, "did you mean '" + alt + "'?")
+    }
+    die("undefined variable '" + name + "' (declare it with: let " + name + " = ...)")
     return nil
 }
 
@@ -1062,7 +1151,7 @@ fn binop(op, a, b, line) {
             if op == "*" { return a * b }
             if b == 0 {
                 CUR_LINE = line
-                die("division by zero")
+                fox_die_hint("division by zero", "foxes never divide by zero")
             }
             if op == "/" { return a / b }
             return a % b
@@ -1320,6 +1409,20 @@ fn eval_node(n, env) {
         if to == "str" or to == "list" or to == "map" {
             if name in GENV.vars {
                 return {is_method: true, f: GENV.vars[name], self: obj}
+            }
+            let cands = []
+            if to == "map" {
+                for k, v in obj { push(cands, k) }
+            }
+            for k, v in GENV.vars { push(cands, k) }
+            let alt = did_you_mean(name, cands)
+            if alt != nil {
+                CUR_LINE = n[1]
+                let msg = "map has no field or method '" + name + "'"
+                if to != "map" {
+                    msg = "a " + to + " has no method '" + name + "'"
+                }
+                fox_die_hint(msg, "did you mean '" + alt + "'?")
             }
             if to == "map" {
                 CUR_LINE = n[1]
@@ -1674,6 +1777,11 @@ fn script_apply(f, arglist) {
 }
 
 fn run_script(path, script_args) {
+    if not exists(path) {
+        eprint("vixen: cannot open '" + path + "'")
+        fox_hint("check the path — scripts usually end in .vix")
+        exit(1)
+    }
     run_source(read(path), path, script_args)
 }
 

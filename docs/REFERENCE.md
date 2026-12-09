@@ -28,15 +28,17 @@ print("run me directly")
 ## Running on Vixen itself
 
 Vixen is self-hosted: `vixen.vix` is a complete interpreter for the language,
-written in the language. The compiled binary boots it, and it runs scripts the
-same way the binary does — same syntax, same stdlib, same semantics:
+written in the language. **Scripts run on it by default** — the compiled
+binary boots it (from next to the executable, the working directory, or the
+copy embedded at build time), and it behaves like the binary does: same
+syntax, same stdlib, same semantics, same fox hints.
 
 ```sh
-vixen vixen.vix script.vix [args...]         # run a script on vixen.vix
-vixen vixen.vix vixen.vix script.vix         # run it on vixen.vix on vixen.vix
-vixen vixen.vix -e 'print("hi {1 + 1}")'     # -e works there too
-vixen vixen.vix --lex script.vix             # dev: dump tokens
-vixen vixen.vix --ast script.vix             # dev: dump the parse tree
+vixen script.vix [args...]         # default: runs on vixen.vix
+vixen vixen.vix script.vix         # explicit, and one layer deeper
+vixen --native script.vix          # the built-in fast interpreter
+vixen --lex script.vix             # dev: dump tokens
+vixen --ast script.vix             # dev: dump the parse tree
 ```
 
 ## Values
