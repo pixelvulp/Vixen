@@ -1,1 +1,142 @@
-# Vixen
+# Vixen 🦊
+
+```
+     /\___/\
+    ( o o  )
+    (  =^=  )
+     (      )
+      (     )
+       ""  ""
+```
+
+**Vixen** is a small, friendly scripting language — named after the Latin word
+for a female fox. It is designed to be **easy to learn** and **easy to use**,
+with first-class support for **shell scripting**, so it can replace Bash for
+your automation scripts.
+
+```vix
+#!/usr/bin/env vixen
+# a complete backup script
+let src = args[0]
+let out = src.trim("/") + "-" + date("%Y%m%d") + ".tar.gz"
+
+let r = run("tar -czf " + out + " " + src)
+if r.code != 0 {
+    eprint("backup failed: " + r.err)
+    exit(r.code)
+}
+print("created " + out)
+```
+
+## Why Vixen
+
+- **Easy to learn** — a handful of concepts: variables, functions, lists, maps,
+  loops. If you know any language, you know Vixen in ten minutes.
+- **Built for the shell** — `run("cmd")` captures output and exit codes,
+  `exec("cmd")` streams them, and `args`, `cd`, `env`, `pwd` make scripts feel
+  native. A `#!/usr/bin/env vixen` shebang makes any script executable.
+- **Truly independent** — the whole interpreter is **one dependency-free C
+  file** (`vixen.c`). No Python, no Node, no libraries, no package manager.
+  A single `cc` command builds it anywhere.
+
+## Quick start
+
+Build it (any C compiler, nothing else needed):
+
+```sh
+cc -O2 -o vixen vixen.c -lm
+```
+
+Run it:
+
+```sh
+./vixen examples/hello.vix          # run a script
+./vixen examples/hello.vix Foxy     # script arguments land in `args`
+./vixen -e 'print(1 + 2)'           # one-liners
+./vixen                             # interactive shell (REPL)
+make test                           # run the test suite
+```
+
+Install it on your `PATH` and every `.vix` script with a shebang becomes a
+command:
+
+```sh
+chmod +x backup.vix
+./backup.vix my-folder
+```
+
+## A two-minute tour
+
+Variables and printing — no semicolons needed:
+
+```vix
+let name = "fox"
+let n = 42
+print("the " + name + " counts to " + str(n))
+```
+
+Lists and maps, with negative indexing and handy methods:
+
+```vix
+let kits = ["ate", "two"]
+kits.push("kits")
+kits[0]              # "ate"
+kits[-1]             # "kits"
+
+let fox = {name: "Vixen", legs: 4, tail: "fluffy"}
+fox.legs             # 4
+fox.cries = "yips!"
+```
+
+Loops over ranges, lists, strings and maps:
+
+```vix
+for i in 1..4 { print(i) }          # 1, 2, 3
+for k, v in fox { print(k, v) }     # key, value pairs
+for c in "fox" { print(c) }         # characters
+```
+
+Functions, including closures:
+
+```vix
+fn add(a, b) { return a + b }
+fn multiplier(n) { return fn (x) { return x * n } }
+let triple = multiplier(3)
+triple(14)                           # 42
+```
+
+Shell superpowers:
+
+```vix
+let r = run("ls -la")        # {code: 0, out: "...", err: "...", ok: true}
+if not r.ok { eprint(r.err) }
+
+exec("make build")           # streams output, returns the exit code
+cd("/tmp")
+env("HOME")                  # read the environment
+setenv("EDITOR", "vixen")
+```
+
+## Documentation
+
+- [docs/REFERENCE.md](docs/REFERENCE.md) — the full language reference
+- [examples/](examples/) — runnable scripts, from FizzBuzz to a backup tool
+- [tests/all.vix](tests/all.vix) — the executable test suite
+
+## Project layout
+
+```
+vixen.c            the entire interpreter (lexer, parser, VM, stdlib)
+examples/          runnable example scripts
+tests/             test suite
+docs/REFERENCE.md  language reference
+```
+
+## Status
+
+Vixen is a v0.1 language: small, solid, and complete for scripting work.
+Roadmap ideas: string interpolation, modules, pipeline sugar (`run("ps") | run("grep fox")`).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
