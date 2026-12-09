@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VIX_VERSION "0.2.0"
+#define VIX_VERSION "0.3.0"
 #define ARENA_BLOCK (1 << 16)
 #define MAX_DEPTH 5000
 
@@ -3089,6 +3089,33 @@ static Value b_exit(VM *vm, Value *args, int argc) {
     return v_nil();
 }
 
+static Value b_apply(VM *vm, Value *args, int argc) {
+    need_args(vm, argc, 2, 2, "apply");
+    List *l = arg_list(vm, args, "apply", 1);
+    if (vm->depth >= MAX_DEPTH) vix_err(vm, vm->line, "too much recursion");
+    Value *tmp = NULL;
+    if (l->count) {
+        tmp = malloc((size_t)l->count * sizeof(Value));
+        if (!tmp) vix_err(vm, vm->line, "out of memory");
+        memcpy(tmp, l->items, (size_t)l->count * sizeof(Value));
+    }
+    int n = (int)l->count;
+    vm->depth++;
+    Value out = call_value(vm, args[0], tmp, n);
+    vm->depth--;
+    free(tmp);
+    return out;
+}
+
+static Value b_globals(VM *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vix_err(vm, vm->line, "globals() expects 0 arguments, got %d", argc);
+    Map *m = map_new(vm);
+    for (long i = 0; i < vm->globals->vars.count; i++)
+        map_put(vm, m, vm->globals->vars.entries[i].k, vm->globals->vars.entries[i].v);
+    return v_obj(V_MAP, m);
+}
+
 static const struct { const char *name; Builtin fn; } BUILTINS[] = {
     {"print", b_print}, {"write", b_write}, {"eprint", b_eprint}, {"ewrite", b_ewrite},
     {"len", b_len}, {"type", b_type}, {"str", b_str}, {"repr", b_repr},
@@ -3109,6 +3136,7 @@ static const struct { const char *name; Builtin fn; } BUILTINS[] = {
     {"env", b_env}, {"setenv", b_setenv}, {"sleep", b_sleep},
     {"time", b_time}, {"date", b_date}, {"rand", b_rand}, {"input", b_input},
     {"assert", b_assert}, {"exit", b_exit},
+    {"apply", b_apply}, {"globals", b_globals},
     {NULL, NULL}
 };
 

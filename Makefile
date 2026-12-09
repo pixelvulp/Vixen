@@ -9,7 +9,11 @@ vixen: vixen.c
 test: vixen
 	./tests/run.sh
 
+selfhost: vixen
+	./vixen vixen.vix tests/all.vix
+	@echo "self-hosted: all tests passed"
+
 clean:
 	rm -f vixen
 
-.PHONY: all test clean
+.PHONY: all test selfhost clean

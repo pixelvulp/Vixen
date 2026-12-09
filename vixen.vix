@@ -1,0 +1,1860 @@
+# vixen.vix — the Vixen interpreter, written in Vixen.
+#
+# This file IS the Vixen language: the lexer, the parser and the evaluator,
+# all in Vixen itself. The compiled `vixen` binary is only the bootstrapping
+# runtime that runs this file — the same way a chip's ROM boots the real
+# operating system:
+#
+#     vixen vixen.vix myscript.vix [args...]
+#
+# It can even run itself, one layer down:
+#
+#     vixen vixen.vix vixen.vix myscript.vix
+
+# Snapshot the runtime's primitives before this file defines anything.
+let HOST_GLOBALS = globals()
+
+let VERSION = "0.3.0-vix"
+
+# ---------- state ----------
+
+let CUR_FILE = "<vixen.vix>"
+let CUR_LINE = 0
+let GENV = nil
+let RETVAL = nil
+let IMPORT_CACHE = {}
+let IMPORT_STACK = []
+
+# ---------- small helpers ----------
+
+fn is_digit(c) { return c >= "0" and c <= "9" }
+fn is_alpha(c) { return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_" }
+fn is_ident_char(c) { return is_alpha(c) or is_digit(c) }
+fn is_hspace(c) { return c == " " or c == "\t" or c == "\r" }
+
+fn plural(n) {
+    if n == 1 { return "" }
+    return "s"
+}
+
+fn die(msg) {
+    eprint("vixen: " + CUR_FILE + ":" + str(CUR_LINE) + ": " + msg)
+    exit(1)
+}
+
+fn dirname(path) {
+    let i = len(path) - 1
+    while i >= 0 {
+        if path[i] == "/" { return slice(path, 0, i) }
+        i -= 1
+    }
+    return ""
+}
+
+fn basename(path) {
+    let i = len(path) - 1
+    while i >= 0 {
+        if path[i] == "/" { return slice(path, i + 1, len(path)) }
+        i -= 1
+    }
+    return path
+}
+
+fn import_stem(path) {
+    let base = basename(path)
+    let n = len(base)
+    let dot = -1
+    let i = n - 1
+    while i >= 0 {
+        if base[i] == "." {
+            if i > 0 { dot = i }
+            break
+        }
+        i -= 1
+    }
+    let name = base
+    if dot > 0 { name = slice(base, 0, dot) }
+    let out = ""
+    if len(name) > 0 and is_digit(name[0]) { out = "_" }
+    for c in name {
+        if is_ident_char(c) { out += c } else { out += "_" }
+    }
+    if len(out) == 0 { return "m_" }
+    return out
+}
+
+fn find_sub(hay, ned) {
+    let hn = len(hay)
+    let nn = len(ned)
+    if nn == 0 { return 0 }
+    let i = 0
+    while i <= hn - nn {
+        if slice(hay, i, i + nn) == ned { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn match_brace(s, open) {
+    let depth = 0
+    let in_str = false
+    let i = open
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if in_str {
+            if c == "\\" {
+                i += 2
+                continue
+            }
+            if c == "\"" { in_str = false }
+            i += 1
+            continue
+        }
+        if c == "\"" {
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == "{" {
+            depth += 1
+        } else if c == "}" {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return nil
+}
+
+fn unescape(raw) {
+    let out = ""
+    let i = 0
+    let n = len(raw)
+    while i < n {
+        let c = raw[i]
+        if c == "\\" and i + 1 < n {
+            let e = raw[i + 1]
+            if e == "n" {
+                out += "\n"
+            } else if e == "t" {
+                out += "\t"
+            } else if e == "r" {
+                out += "\r"
+            } else if e == "0" {
+                out += "\0"
+            } else if e == "e" {
+                out += "\e"
+            } else {
+                out += e
+            }
+            i += 2
+            continue
+        }
+        out += c
+        i += 1
+    }
+    return out
+}
+
+# ---------- lexer ----------
+#
+# Tokens are maps: { t: type, line: n, v: value }.
+# Soft failures produce a single { t: "err", ... } token instead of dying,
+# so interpolation sub-parses can fail politely and fall back to text.
+
+let KEYWORDS = ["let", "fn", "if", "else", "while", "for", "in", "return",
+                "break", "continue", "true", "false", "nil", "and", "or", "not",
+                "import", "as"]
+
+fn lex(src) {
+    let toks = []
+    let i = 0
+    let n = len(src)
+    let line = 1
+    while i < n {
+        let c = src[i]
+
+        if c == "\n" {
+            let ln = line
+            while i < n and src[i] == "\n" {
+                i += 1
+                line += 1
+            }
+            push(toks, {t: "newline", line: ln})
+            continue
+        }
+
+        if is_hspace(c) {
+            i += 1
+            continue
+        }
+
+        if c == "#" {
+            while i < n and src[i] != "\n" { i += 1 }
+            continue
+        }
+
+        if c == "/" and i + 1 < n and src[i + 1] == "/" {
+            while i < n and src[i] != "\n" { i += 1 }
+            continue
+        }
+
+        if is_digit(c) or (c == "." and i + 1 < n and is_digit(src[i + 1])) {
+            let start = i
+            let isf = false
+            while i < n and is_digit(src[i]) { i += 1 }
+            if i + 1 < n and src[i] == "." and is_digit(src[i + 1]) {
+                isf = true
+                i += 1
+                while i < n and is_digit(src[i]) { i += 1 }
+            }
+            if i < n and (src[i] == "e" or src[i] == "E") {
+                let save = i
+                i += 1
+                if i < n and (src[i] == "+" or src[i] == "-") { i += 1 }
+                if i < n and is_digit(src[i]) {
+                    isf = true
+                    while i < n and is_digit(src[i]) { i += 1 }
+                } else {
+                    i = save
+                }
+            }
+            let text = slice(src, start, i)
+            if isf {
+                push(toks, {t: "float", line: line, v: float(text)})
+            } else {
+                push(toks, {t: "int", line: line, v: int(text)})
+            }
+            continue
+        }
+
+        if c == "\"" {
+            let ln = line
+            i += 1
+            let raw = ""
+            let has_brace = false
+            let closed = false
+            while i < n {
+                let ch = src[i]
+                if ch == "\n" { break }
+                if ch == "\\" {
+                    if i + 1 >= n { break }
+                    let e = src[i + 1]
+                    if e == "\n" {
+                        line += 1
+                        i += 2
+                        continue
+                    }
+                    raw += "\\"
+                    raw += e
+                    i += 2
+                    continue
+                }
+                if ch == "\"" {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if ch == "{" { has_brace = true }
+                raw += ch
+                i += 1
+            }
+            if not closed {
+                push(toks, {t: "err", line: ln, v: "unterminated string"})
+                break
+            }
+            let tt = "str"
+            if has_brace { tt = "istr" }
+            push(toks, {t: tt, line: ln, v: raw})
+            continue
+        }
+
+        if is_alpha(c) {
+            let start = i
+            while i < n and is_ident_char(src[i]) { i += 1 }
+            let w = slice(src, start, i)
+            let tt = "ident"
+            if w in KEYWORDS { tt = w }
+            push(toks, {t: tt, line: line, v: w})
+            continue
+        }
+
+        let two = ""
+        if i + 1 < n { two = slice(src, i, i + 2) }
+        let tt = ""
+        if two == ".." or two == "==" or two == "!=" or two == "<=" or two == ">=" {
+            tt = two
+        } else if two == "+=" or two == "-=" or two == "*=" or two == "/=" or two == "%=" {
+            tt = two
+        } else if two == "||" {
+            tt = "or"
+        } else if two == "&&" {
+            tt = "and"
+        }
+        if tt != "" {
+            push(toks, {t: tt, line: line})
+            i += 2
+            continue
+        }
+
+        if c == "+" or c == "-" or c == "*" or c == "/" or c == "%" or
+           c == "<" or c == ">" or c == "=" or c == "|" or
+           c == "(" or c == ")" or c == "[" or c == "]" or
+           c == "{" or c == "}" or c == "," or c == ":" or c == ";" or c == "." {
+            push(toks, {t: c, line: line})
+            i += 1
+            continue
+        }
+
+        push(toks, {t: "err", line: line, v: "unexpected character '" + c + "'"})
+        break
+    }
+    push(toks, {t: "eof", line: line})
+    return toks
+}
+
+# ---------- parser ----------
+#
+# Nodes are lists: [kind, line, ...]. There are no exceptions in Vixen, so
+# parse functions use a sticky error: p.err is set on the first failure and
+# every parse function returns nil from then on. Callers check p.err.
+
+fn new_parser(toks) {
+    return {toks: toks, pos: 0, err: nil}
+}
+
+fn p_peek(p) {
+    return p.toks[p.pos]
+}
+
+fn p_peek2(p) {
+    if p.pos + 1 < len(p.toks) { return p.toks[p.pos + 1] }
+    return p.toks[len(p.toks) - 1]
+}
+
+fn p_peek3(p) {
+    if p.pos + 2 < len(p.toks) { return p.toks[p.pos + 2] }
+    return p.toks[len(p.toks) - 1]
+}
+
+fn p_next(p) {
+    let t = p.toks[p.pos]
+    if t.t != "eof" { p.pos += 1 }
+    return t
+}
+
+fn p_at(p, t) {
+    return p_peek(p).t == t
+}
+
+fn p_eat(p, t) {
+    if p_at(p, t) {
+        p_next(p)
+        return true
+    }
+    return false
+}
+
+fn p_fail(p, msg) {
+    if p.err == nil {
+        let tok = p_peek(p)
+        let got = tok.t
+        if tok.t == "err" { got = tok.v }
+        p.err = msg + ", got '" + got + "'"
+        p.errline = tok.line
+    }
+    return nil
+}
+
+fn p_expect(p, t, what) {
+    if p.err != nil { return nil }
+    if p_at(p, t) { return p_next(p) }
+    return p_fail(p, "expected " + what)
+}
+
+fn p_skip_nl(p) {
+    while p_at(p, "newline") or p_at(p, ";") {
+        p_next(p)
+    }
+}
+
+fn parse_program(p) {
+    if p.err != nil { return nil }
+    let stmts = []
+    p_skip_nl(p)
+    while not p_at(p, "eof") {
+        if p_peek(p).t == "err" {
+            p_fail(p, "unexpected input")
+            return nil
+        }
+        let s = parse_stmt(p)
+        if p.err != nil { return nil }
+        push(stmts, s)
+        p_skip_nl(p)
+    }
+    return ["block", 0, stmts]
+}
+
+fn parse_block(p) {
+    if p.err != nil { return nil }
+    let t = p_peek(p)
+    if not p_eat(p, "{") {
+        p_fail(p, "expected '{'")
+        return nil
+    }
+    p_skip_nl(p)
+    let stmts = []
+    while not p_at(p, "}") and not p_at(p, "eof") {
+        if p_peek(p).t == "err" {
+            p_fail(p, "unexpected input")
+            return nil
+        }
+        let s = parse_stmt(p)
+        if p.err != nil { return nil }
+        push(stmts, s)
+        p_skip_nl(p)
+    }
+    if not p_eat(p, "}") {
+        p_fail(p, "expected '}'")
+        return nil
+    }
+    return ["block", t.line, stmts]
+}
+
+fn parse_params(p) {
+    if not p_eat(p, "(") {
+        p_fail(p, "expected '('")
+        return nil
+    }
+    p_skip_nl(p)
+    let params = []
+    if not p_at(p, ")") {
+        while true {
+            let id = p_expect(p, "ident", "a parameter name")
+            if p.err != nil { return nil }
+            push(params, id.v)
+            p_skip_nl(p)
+            if p_eat(p, ",") {
+                p_skip_nl(p)
+                if p_at(p, ")") { break }
+                continue
+            }
+            break
+        }
+    }
+    if not p_eat(p, ")") {
+        p_fail(p, "expected ')' after parameters")
+        return nil
+    }
+    return params
+}
+
+fn parse_fn_rest(p, name, line) {
+    if p.err != nil { return nil }
+    let params = parse_params(p)
+    if p.err != nil { return nil }
+    p_skip_nl(p)
+    let body = parse_block(p)
+    if p.err != nil { return nil }
+    return ["fndecl", line, name, params, body]
+}
+
+fn parse_stmt(p) {
+    if p.err != nil { return nil }
+    p_skip_nl(p)
+    let t = p_peek(p)
+    if t.t == "eof" { return ["nop", t.line] }
+
+    if t.t == "let" {
+        p_next(p)
+        let id = p_expect(p, "ident", "a variable name after 'let'")
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        let val = nil
+        if p_eat(p, "=") {
+            p_skip_nl(p)
+            val = parse_expr(p)
+            if p.err != nil { return nil }
+        }
+        return ["let", id.line, id.v, val]
+    }
+
+    if t.t == "fn" and p_peek2(p).t == "ident" and p_peek3(p).t == "(" {
+        p_next(p)
+        let id = p_next(p)
+        return parse_fn_rest(p, id.v, id.line)
+    }
+
+    if t.t == "if" {
+        p_next(p)
+        let cond = parse_expr(p)
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        let then = parse_block(p)
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        let els = nil
+        if p_eat(p, "else") {
+            p_skip_nl(p)
+            if p_at(p, "if") {
+                els = parse_stmt(p)
+            } else {
+                els = parse_block(p)
+            }
+            if p.err != nil { return nil }
+        }
+        return ["if", t.line, cond, then, els]
+    }
+
+    if t.t == "while" {
+        p_next(p)
+        let cond = parse_expr(p)
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        let body = parse_block(p)
+        if p.err != nil { return nil }
+        return ["while", t.line, cond, body]
+    }
+
+    if t.t == "for" {
+        p_next(p)
+        let id1 = p_expect(p, "ident", "a loop variable after 'for'")
+        if p.err != nil { return nil }
+        let id2 = nil
+        if p_eat(p, ",") {
+            let t2 = p_expect(p, "ident", "a second loop variable after ','")
+            if p.err != nil { return nil }
+            id2 = t2.v
+        }
+        if not p_eat(p, "in") {
+            p_fail(p, "expected 'in' in for loop")
+            return nil
+        }
+        p_skip_nl(p)
+        let iter = parse_expr(p)
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        let body = parse_block(p)
+        if p.err != nil { return nil }
+        return ["for", t.line, id1.v, id2, iter, body]
+    }
+
+    if t.t == "return" {
+        p_next(p)
+        let e = nil
+        if not (p_at(p, "newline") or p_at(p, ";") or p_at(p, "}") or p_at(p, "eof")) {
+            e = parse_expr(p)
+            if p.err != nil { return nil }
+        }
+        return ["return", t.line, e]
+    }
+
+    if t.t == "break" {
+        p_next(p)
+        return ["break", t.line]
+    }
+
+    if t.t == "continue" {
+        p_next(p)
+        return ["continue", t.line]
+    }
+
+    if t.t == "{" {
+        return parse_block(p)
+    }
+
+    if t.t == "import" {
+        p_next(p)
+        p_skip_nl(p)
+        let path = parse_expr(p)
+        if p.err != nil { return nil }
+        let alias = nil
+        if p_eat(p, "as") {
+            let a = p_expect(p, "ident", "a module name after 'as'")
+            if p.err != nil { return nil }
+            alias = a.v
+        }
+        return ["import", t.line, path, alias]
+    }
+
+    let e = parse_expr(p)
+    if p.err != nil { return nil }
+    let tt = p_peek(p).t
+    if tt == "=" or tt == "+=" or tt == "-=" or tt == "*=" or tt == "/=" or tt == "%=" {
+        p_next(p)
+        if e[0] != "ident" and e[0] != "index" and e[0] != "dot" {
+            p_fail(p, "invalid assignment target")
+            return nil
+        }
+        p_skip_nl(p)
+        let rhs = parse_expr(p)
+        if p.err != nil { return nil }
+        e = ["assign", t.line, tt, e, rhs]
+    }
+    return ["exprstmt", t.line, e]
+}
+
+# ---------- expressions ----------
+
+fn parse_expr(p) {
+    return parse_or(p)
+}
+
+fn parse_or(p) {
+    if p.err != nil { return nil }
+    let e = parse_and(p)
+    if p.err != nil { return nil }
+    while p_at(p, "or") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_and(p)
+        if p.err != nil { return nil }
+        e = ["binop", t.line, "or", e, r]
+    }
+    return e
+}
+
+fn parse_and(p) {
+    if p.err != nil { return nil }
+    let e = parse_not(p)
+    if p.err != nil { return nil }
+    while p_at(p, "and") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_not(p)
+        if p.err != nil { return nil }
+        e = ["binop", t.line, "and", e, r]
+    }
+    return e
+}
+
+fn parse_not(p) {
+    if p.err != nil { return nil }
+    if p_at(p, "not") {
+        let t = p_next(p)
+        let e = parse_not(p)
+        if p.err != nil { return nil }
+        return ["unop", t.line, "not", e]
+    }
+    return parse_cmp(p)
+}
+
+fn parse_cmp(p) {
+    if p.err != nil { return nil }
+    let e = parse_pipe(p)
+    if p.err != nil { return nil }
+    while p_at(p, "==") or p_at(p, "!=") or p_at(p, "<") or p_at(p, "<=") or
+          p_at(p, ">") or p_at(p, ">=") or p_at(p, "in") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_pipe(p)
+        if p.err != nil { return nil }
+        e = ["binop", t.line, t.t, e, r]
+    }
+    return e
+}
+
+fn parse_pipe(p) {
+    if p.err != nil { return nil }
+    let e = parse_range(p)
+    if p.err != nil { return nil }
+    while p_at(p, "|") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_range(p)
+        if p.err != nil { return nil }
+        e = ["binop", t.line, "|", e, r]
+    }
+    return e
+}
+
+fn parse_range(p) {
+    if p.err != nil { return nil }
+    let e = parse_add(p)
+    if p.err != nil { return nil }
+    if p_at(p, "..") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_add(p)
+        if p.err != nil { return nil }
+        return ["range", t.line, e, r]
+    }
+    return e
+}
+
+fn parse_add(p) {
+    if p.err != nil { return nil }
+    let e = parse_mul(p)
+    if p.err != nil { return nil }
+    while p_at(p, "+") or p_at(p, "-") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_mul(p)
+        if p.err != nil { return nil }
+        e = ["binop", t.line, t.t, e, r]
+    }
+    return e
+}
+
+fn parse_mul(p) {
+    if p.err != nil { return nil }
+    let e = parse_unary(p)
+    if p.err != nil { return nil }
+    while p_at(p, "*") or p_at(p, "/") or p_at(p, "%") {
+        let t = p_next(p)
+        p_skip_nl(p)
+        let r = parse_unary(p)
+        if p.err != nil { return nil }
+        e = ["binop", t.line, t.t, e, r]
+    }
+    return e
+}
+
+fn parse_unary(p) {
+    if p.err != nil { return nil }
+    if p_at(p, "-") {
+        let t = p_next(p)
+        let e = parse_unary(p)
+        if p.err != nil { return nil }
+        return ["unop", t.line, "-", e]
+    }
+    return parse_postfix(p)
+}
+
+fn parse_postfix(p) {
+    if p.err != nil { return nil }
+    let e = parse_primary(p)
+    if p.err != nil { return nil }
+    while true {
+        if p_at(p, "(") {
+            let ln = p_peek(p).line
+            p_next(p)
+            p_skip_nl(p)
+            let args = []
+            if not p_at(p, ")") {
+                while true {
+                    let a = parse_expr(p)
+                    if p.err != nil { return nil }
+                    push(args, a)
+                    p_skip_nl(p)
+                    if p_eat(p, ",") {
+                        p_skip_nl(p)
+                        if p_at(p, ")") { break }
+                        continue
+                    }
+                    break
+                }
+            }
+            if not p_eat(p, ")") {
+                p_fail(p, "expected ')' after arguments")
+                return nil
+            }
+            e = ["call", ln, e, args]
+            continue
+        }
+        if p_at(p, "[") {
+            let ln = p_peek(p).line
+            p_next(p)
+            p_skip_nl(p)
+            let idx = parse_expr(p)
+            if p.err != nil { return nil }
+            p_skip_nl(p)
+            if not p_eat(p, "]") {
+                p_fail(p, "expected ']' after index")
+                return nil
+            }
+            e = ["index", ln, e, idx]
+            continue
+        }
+        if p_at(p, ".") {
+            let ln = p_peek(p).line
+            p_next(p)
+            let id = p_expect(p, "ident", "a field or method name after '.'")
+            if p.err != nil { return nil }
+            e = ["dot", ln, e, id.v]
+            continue
+        }
+        break
+    }
+    return e
+}
+
+fn parse_interp(p, tok) {
+    let raw = tok.v
+    let parts = []
+    let lit = ""
+    let i = 0
+    let n = len(raw)
+    while i < n {
+        let c = raw[i]
+        if c == "\\" and i + 1 < n {
+            if raw[i + 1] == "{" {
+                lit += "{"
+            } else {
+                lit += "\\"
+                lit += raw[i + 1]
+            }
+            i += 2
+            continue
+        }
+        if c == "{" {
+            let j = match_brace(raw, i)
+            if j != nil and j > i + 1 {
+                let a = i + 1
+                let b = j
+                while a < b and is_hspace(raw[a]) { a += 1 }
+                while b > a and is_hspace(raw[b - 1]) { b -= 1 }
+                if b > a {
+                    let srcx = slice(raw, a, b)
+                    let sub = new_parser(lex(srcx))
+                    let ex = parse_expr(sub)
+                    if sub.err == nil and ex != nil and p_at(sub, "eof") {
+                        if lit != "" {
+                            push(parts, ["s", unescape(lit)])
+                            lit = ""
+                        }
+                        let callee = ["ident", tok.line, "str"]
+                        push(parts, ["e", ["call", tok.line, callee, [ex]]])
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+            lit += "{"
+            i += 1
+            continue
+        }
+        lit += c
+        i += 1
+    }
+    if lit != "" or len(parts) == 0 {
+        push(parts, ["s", unescape(lit)])
+    }
+    return ["istr", tok.line, parts]
+}
+
+fn parse_primary(p) {
+    if p.err != nil { return nil }
+    let t = p_peek(p)
+
+    if t.t == "int" {
+        p_next(p)
+        return ["int", t.line, t.v]
+    }
+    if t.t == "float" {
+        p_next(p)
+        return ["float", t.line, t.v]
+    }
+    if t.t == "str" {
+        p_next(p)
+        return ["str", t.line, unescape(t.v)]
+    }
+    if t.t == "istr" {
+        p_next(p)
+        return parse_interp(p, t)
+    }
+    if t.t == "ident" {
+        p_next(p)
+        return ["ident", t.line, t.v]
+    }
+    if t.t == "true" {
+        p_next(p)
+        return ["bool", t.line, true]
+    }
+    if t.t == "false" {
+        p_next(p)
+        return ["bool", t.line, false]
+    }
+    if t.t == "nil" {
+        p_next(p)
+        return ["nil", t.line]
+    }
+    if t.t == "fn" {
+        p_next(p)
+        let params = parse_params(p)
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        let body = parse_block(p)
+        if p.err != nil { return nil }
+        return ["fn", t.line, params, body]
+    }
+    if t.t == "(" {
+        p_next(p)
+        p_skip_nl(p)
+        let e = parse_expr(p)
+        if p.err != nil { return nil }
+        p_skip_nl(p)
+        if not p_eat(p, ")") {
+            p_fail(p, "expected ')'")
+            return nil
+        }
+        return e
+    }
+    if t.t == "[" {
+        p_next(p)
+        p_skip_nl(p)
+        let elems = []
+        if not p_at(p, "]") {
+            while true {
+                let e = parse_expr(p)
+                if p.err != nil { return nil }
+                push(elems, e)
+                p_skip_nl(p)
+                if p_eat(p, ",") {
+                    p_skip_nl(p)
+                    if p_at(p, "]") { break }
+                    continue
+                }
+                break
+            }
+        }
+        if not p_eat(p, "]") {
+            p_fail(p, "expected ']' after list")
+            return nil
+        }
+        return ["list", t.line, elems]
+    }
+    if t.t == "{" {
+        p_next(p)
+        p_skip_nl(p)
+        let pairs = []
+        if not p_at(p, "}") {
+            while true {
+                let k = parse_expr(p)
+                if p.err != nil { return nil }
+                if k[0] == "ident" { k = ["str", k[1], k[2]] }
+                p_skip_nl(p)
+                if not p_eat(p, ":") {
+                    p_fail(p, "expected ':' after map key")
+                    return nil
+                }
+                p_skip_nl(p)
+                let v = parse_expr(p)
+                if p.err != nil { return nil }
+                push(pairs, k)
+                push(pairs, v)
+                p_skip_nl(p)
+                if p_eat(p, ",") {
+                    p_skip_nl(p)
+                    if p_at(p, "}") { break }
+                    continue
+                }
+                break
+            }
+        }
+        if not p_eat(p, "}") {
+            p_fail(p, "expected '}' after map")
+            return nil
+        }
+        return ["map", t.line, pairs]
+    }
+    if t.t == "err" {
+        p_fail(p, t.v)
+        return nil
+    }
+    return p_fail(p, "unexpected token")
+}
+
+# ---------- evaluator ----------
+#
+# Environments are maps: { vars: {...}, parent: env }.
+# Closures are maps: { is_closure: true, params, body, env, name }.
+# exec_node returns "ok", "return", "break" or "continue"; the return value
+# travels through RETVAL because Vixen has no exceptions to carry it in.
+
+fn truthy(v) {
+    if v == nil { return false }
+    if type(v) == "bool" { return v }
+    return true
+}
+
+fn is_num(v) {
+    let t = type(v)
+    return t == "int" or t == "float"
+}
+
+fn env_new(parent) {
+    return {vars: {}, parent: parent}
+}
+
+fn env_has(env, name) {
+    let e = env
+    while e != nil {
+        if name in e.vars { return true }
+        e = e.parent
+    }
+    return false
+}
+
+fn env_get(env, name, line) {
+    let e = env
+    while e != nil {
+        if name in e.vars { return e.vars[name] }
+        e = e.parent
+    }
+    CUR_LINE = line
+    die("undefined variable '" + name + "'")
+    return nil
+}
+
+fn env_define(env, name, v) {
+    env.vars[name] = v
+}
+
+fn value_eq(a, b, depth) {
+    if depth > 100 { return true }
+    let ta = type(a)
+    let tb = type(b)
+    if ta == "int" and tb == "int" { return a == b }
+    if is_num(a) and is_num(b) { return a + 0.0 == b + 0.0 }
+    if ta != tb { return false }
+    if ta == "nil" { return true }
+    if ta == "list" {
+        if len(a) != len(b) { return false }
+        let i = 0
+        while i < len(a) {
+            if not value_eq(a[i], b[i], depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if ta == "map" {
+        if len(a) != len(b) { return false }
+        for k, v in a {
+            if not (k in b) { return false }
+            if not value_eq(v, b[k], depth + 1) { return false }
+        }
+        return true
+    }
+    return a == b
+}
+
+fn compound_op(op) {
+    if op == "+=" { return "+" }
+    if op == "-=" { return "-" }
+    if op == "*=" { return "*" }
+    if op == "/=" { return "/" }
+    return "%"
+}
+
+fn binop(op, a, b, line) {
+    if op == "==" { return value_eq(a, b, 0) }
+    if op == "!=" { return not value_eq(a, b, 0) }
+    if op == "in" { return op_in(a, b, line) }
+
+    if op == "+" {
+        if is_num(a) and is_num(b) { return a + b }
+        if type(a) == "str" and type(b) == "str" { return a + b }
+        if type(a) == "list" and type(b) == "list" {
+            let out = []
+            for x in a { push(out, x) }
+            for x in b { push(out, x) }
+            return out
+        }
+        CUR_LINE = line
+        die("cannot add " + type(a) + " and " + type(b) + " (use str() to convert)")
+    }
+
+    if op == "-" or op == "*" or op == "/" or op == "%" {
+        if is_num(a) and is_num(b) {
+            if op == "-" { return a - b }
+            if op == "*" { return a * b }
+            if b == 0 {
+                CUR_LINE = line
+                die("division by zero")
+            }
+            if op == "/" { return a / b }
+            return a % b
+        }
+        CUR_LINE = line
+        die("cannot apply '" + op + "' to " + type(a) + " and " + type(b))
+    }
+
+    if op == "<" or op == "<=" or op == ">" or op == ">=" {
+        let ta = type(a)
+        let tb = type(b)
+        if ta == "str" and tb == "str" {
+            if op == "<" { return a < b }
+            if op == "<=" { return a <= b }
+            if op == ">" { return a > b }
+            return a >= b
+        }
+        if is_num(a) and is_num(b) {
+            if op == "<" { return a < b }
+            if op == "<=" { return a <= b }
+            if op == ">" { return a > b }
+            return a >= b
+        }
+        CUR_LINE = line
+        die("cannot compare " + ta + " and " + tb + " with an ordering operator")
+    }
+
+    CUR_LINE = line
+    die("internal: unknown operator '" + op + "'")
+    return nil
+}
+
+fn op_in(a, b, line) {
+    let tb = type(b)
+    if tb == "list" {
+        for x in b {
+            if value_eq(x, a, 0) { return true }
+        }
+        return false
+    }
+    if tb == "str" {
+        if type(a) != "str" {
+            CUR_LINE = line
+            die("'in' on a string expects a string on the left, got " + type(a))
+        }
+        return find_sub(b, a) >= 0
+    }
+    if tb == "map" { return a in b }
+    CUR_LINE = line
+    die("'in' needs a list, string or map on the right, got " + tb)
+}
+
+fn call_closure(f, args, line) {
+    if len(args) != len(f.params) {
+        let nm = "function"
+        if f.name != nil { nm = f.name + "()" }
+        CUR_LINE = line
+        die(nm + " expects " + str(len(f.params)) + " argument" + plural(len(f.params)) +
+            ", got " + str(len(args)))
+    }
+    let env = env_new(f.env)
+    let i = 0
+    while i < len(f.params) {
+        env_define(env, f.params[i], args[i])
+        i += 1
+    }
+    let st = exec_node(f.body, env)
+    if st == "return" {
+        let r = RETVAL
+        RETVAL = nil
+        return r
+    }
+    return nil
+}
+
+fn call_value(callee, args, line) {
+    if callee == nil {
+        CUR_LINE = line
+        die("nil is not callable — maybe the function forgot its return")
+    }
+    if type(callee) == "map" {
+        if "is_closure" in callee { return call_closure(callee, args, line) }
+        if "is_method" in callee {
+            let all = [callee.self]
+            for a in args { push(all, a) }
+            return apply(callee.f, all)
+        }
+    }
+    if is_num(callee) {
+        CUR_LINE = line
+        die("numbers are not callable — did you mean to compare with == ?")
+    }
+    if type(callee) == "str" {
+        CUR_LINE = line
+        die("strings are not callable — for shell commands use run(\"...\")")
+    }
+    return apply(callee, args)
+}
+
+fn pipe_text(a, line) {
+    if type(a) == "str" { return a }
+    if type(a) == "map" and "out" in a {
+        let out = a["out"]
+        if type(out) == "str" { return out }
+    }
+    CUR_LINE = line
+    die("pipes carry text — pipe r.out from a run() result, not a " + type(a))
+    return nil
+}
+
+fn eval_pipe(a, right, env) {
+    if type(a) == "map" and "out" in a {
+        a = a["out"]
+    }
+    if right[0] == "call" and right[2][0] == "ident" {
+        let nm = right[2][2]
+        if env_has(GENV, nm) {
+            let f = GENV.vars[nm]
+            let args = []
+            for x in right[3] { push(args, eval_node(x, env)) }
+            if not (type(f) == "map" and "is_closure" in f) {
+                if nm == "run" or nm == "exec" {
+                    push(args, pipe_text(a, right[1]))
+                    return apply(f, args)
+                }
+            }
+            let all = [a]
+            for x in args { push(all, x) }
+            return call_value(f, all, right[1])
+        }
+        CUR_LINE = right[1]
+        die("undefined variable '" + nm + "'")
+    }
+    let f = eval_node(right, env)
+    return call_value(f, [a], right[1])
+}
+
+fn eval_node(n, env) {
+    CUR_LINE = n[1]
+    let kind = n[0]
+
+    if kind == "int" or kind == "float" or kind == "str" or kind == "bool" {
+        return n[2]
+    }
+    if kind == "nil" { return nil }
+    if kind == "ident" { return env_get(env, n[2], n[1]) }
+
+    if kind == "list" {
+        let l = []
+        for e in n[2] { push(l, eval_node(e, env)) }
+        return l
+    }
+
+    if kind == "map" {
+        let m = {}
+        let pairs = n[2]
+        let i = 0
+        while i < len(pairs) {
+            let k = eval_node(pairs[i], env)
+            let v = eval_node(pairs[i + 1], env)
+            m[k] = v
+            i += 2
+        }
+        return m
+    }
+
+    if kind == "istr" {
+        let out = ""
+        for part in n[2] {
+            if part[0] == "s" {
+                out += part[1]
+            } else {
+                out += str(eval_node(part[1], env))
+            }
+        }
+        return out
+    }
+
+    if kind == "fn" {
+        return {is_closure: true, params: n[2], body: n[3], env: env, name: nil}
+    }
+
+    if kind == "range" {
+        let a = eval_node(n[2], env)
+        let b = eval_node(n[3], env)
+        if type(a) != "int" or type(b) != "int" {
+            CUR_LINE = n[1]
+            die("range bounds must be ints, got " + type(a) + ".." + type(b))
+        }
+        let out = []
+        let i = a
+        while i < b {
+            push(out, i)
+            i += 1
+        }
+        return out
+    }
+
+    if kind == "unop" {
+        let v = eval_node(n[3], env)
+        if n[2] == "not" { return not truthy(v) }
+        if is_num(v) { return -v }
+        CUR_LINE = n[1]
+        die("cannot negate a value of type " + type(v))
+    }
+
+    if kind == "binop" {
+        let op = n[2]
+        let a = eval_node(n[3], env)
+        if op == "and" {
+            if not truthy(a) { return false }
+            return truthy(eval_node(n[4], env))
+        }
+        if op == "or" {
+            if truthy(a) { return true }
+            return truthy(eval_node(n[4], env))
+        }
+        if op == "|" { return eval_pipe(a, n[4], env) }
+        let b = eval_node(n[4], env)
+        return binop(op, a, b, n[1])
+    }
+
+    if kind == "index" {
+        let obj = eval_node(n[2], env)
+        let idx = eval_node(n[3], env)
+        let to = type(obj)
+        if to == "list" or to == "str" {
+            if type(idx) != "int" {
+                CUR_LINE = n[1]
+                die(to + " index must be an int, got " + type(idx))
+            }
+            let ln = len(obj)
+            let i = idx
+            if i < 0 { i += ln }
+            if i < 0 or i >= ln {
+                CUR_LINE = n[1]
+                die(to + " index " + str(idx) + " out of range (length " + str(ln) + ")")
+            }
+            return obj[i]
+        }
+        if to == "map" {
+            if idx in obj { return obj[idx] }
+            CUR_LINE = n[1]
+            die("map has no key " + repr(idx))
+        }
+        CUR_LINE = n[1]
+        die("cannot index a " + to)
+    }
+
+    if kind == "dot" {
+        let obj = eval_node(n[2], env)
+        let name = n[3]
+        let to = type(obj)
+        if to == "map" and name in obj { return obj[name] }
+        if to == "str" or to == "list" or to == "map" {
+            if name in GENV.vars {
+                return {is_method: true, f: GENV.vars[name], self: obj}
+            }
+            if to == "map" {
+                CUR_LINE = n[1]
+                die("map has no field or method '" + name + "'")
+            }
+        }
+        CUR_LINE = n[1]
+        die("a " + to + " has no field or method '" + name + "'")
+    }
+
+    if kind == "call" {
+        let f = eval_node(n[2], env)
+        let args = []
+        for a in n[3] { push(args, eval_node(a, env)) }
+        return call_value(f, args, n[1])
+    }
+
+    if kind == "assign" {
+        return eval_assign(n, env)
+    }
+
+    CUR_LINE = n[1]
+    die("internal: unknown expression kind '" + kind + "'")
+    return nil
+}
+
+fn eval_assign(n, env) {
+    let op = n[2]
+    let target = n[3]
+    let rhs = eval_node(n[4], env)
+
+    if target[0] == "ident" {
+        let name = target[2]
+        if op != "=" {
+            if not env_has(env, name) {
+                CUR_LINE = n[1]
+                die("undefined variable '" + name + "'")
+            }
+            rhs = binop(compound_op(op), env_get(env, name, n[1]), rhs, n[1])
+        }
+        let e = env
+        while e != nil {
+            if name in e.vars {
+                e.vars[name] = rhs
+                return rhs
+            }
+            e = e.parent
+        }
+        CUR_LINE = n[1]
+        die("undefined variable '" + name + "' (declare it with: let " + name + " = ...)")
+    }
+
+    if target[0] == "index" {
+        let obj = eval_node(target[2], env)
+        let idx = eval_node(target[3], env)
+        let to = type(obj)
+        if to == "list" {
+            if type(idx) != "int" {
+                CUR_LINE = n[1]
+                die("list index must be an int, got " + type(idx))
+            }
+            let ln = len(obj)
+            let i = idx
+            if i < 0 { i += ln }
+            if i < 0 or i > ln {
+                CUR_LINE = n[1]
+                die("list index " + str(idx) + " out of range (length " + str(ln) + ")")
+            }
+            if op != "=" {
+                if i == ln {
+                    CUR_LINE = n[1]
+                    die("list index " + str(idx) + " out of range (length " + str(ln) + ")")
+                }
+                rhs = binop(compound_op(op), obj[i], rhs, n[1])
+            }
+            if i == ln {
+                push(obj, rhs)
+            } else {
+                obj[i] = rhs
+            }
+            return rhs
+        }
+        if to == "map" {
+            if op != "=" {
+                let old = nil
+                if idx in obj { old = obj[idx] }
+                rhs = binop(compound_op(op), old, rhs, n[1])
+            }
+            obj[idx] = rhs
+            return rhs
+        }
+        if to == "str" {
+            CUR_LINE = n[1]
+            die("strings are immutable — build a new one with + or slice()")
+        }
+        CUR_LINE = n[1]
+        die("cannot assign into a " + to)
+    }
+
+    if target[0] == "dot" {
+        let obj = eval_node(target[2], env)
+        let name = target[3]
+        if type(obj) != "map" {
+            CUR_LINE = n[1]
+            die("cannot set field '" + name + "' on a " + type(obj))
+        }
+        if op != "=" {
+            let old = nil
+            if name in obj { old = obj[name] }
+            rhs = binop(compound_op(op), old, rhs, n[1])
+        }
+        obj[name] = rhs
+        return rhs
+    }
+
+    CUR_LINE = n[1]
+    die("internal: unknown assignment target '" + target[0] + "'")
+    return nil
+}
+
+# ---------- statements ----------
+
+fn exec_node(n, env) {
+    CUR_LINE = n[1]
+    let kind = n[0]
+
+    if kind == "nop" { return "ok" }
+
+    if kind == "block" {
+        let benv = env_new(env)
+        for s in n[2] {
+            let st = exec_node(s, benv)
+            if st != "ok" { return st }
+        }
+        return "ok"
+    }
+
+    if kind == "let" {
+        let v = nil
+        if n[3] != nil { v = eval_node(n[3], env) }
+        env_define(env, n[2], v)
+        return "ok"
+    }
+
+    if kind == "fndecl" {
+        env_define(env, n[2], {is_closure: true, params: n[3], body: n[4], env: env, name: n[2]})
+        return "ok"
+    }
+
+    if kind == "if" {
+        if truthy(eval_node(n[2], env)) {
+            return exec_node(n[3], env)
+        }
+        if n[4] != nil { return exec_node(n[4], env) }
+        return "ok"
+    }
+
+    if kind == "while" {
+        while truthy(eval_node(n[2], env)) {
+            let st = exec_node(n[3], env)
+            if st == "return" { return "return" }
+            if st == "break" { break }
+        }
+        return "ok"
+    }
+
+    if kind == "for" {
+        let iter = n[4]
+        let body = n[5]
+
+        if iter[0] == "range" {
+            let a = eval_node(iter[2], env)
+            let b = eval_node(iter[3], env)
+            if type(a) != "int" or type(b) != "int" {
+                CUR_LINE = n[1]
+                die("range bounds must be ints, got " + type(a) + ".." + type(b))
+            }
+            let i = a
+            while i < b {
+                let fe = env_new(env)
+                env_define(fe, n[2], i)
+                let st = exec_node(body, fe)
+                if st == "return" { return "return" }
+                if st == "break" { break }
+                i += 1
+            }
+            return "ok"
+        }
+
+        let coll = eval_node(iter, env)
+        let tc = type(coll)
+
+        if tc == "list" {
+            let cnt = len(coll)
+            let i = 0
+            while i < cnt {
+                let fe = env_new(env)
+                env_define(fe, n[2], coll[i])
+                if n[3] != nil { env_define(fe, n[3], i) }
+                let st = exec_node(body, fe)
+                if st == "return" { return "return" }
+                if st == "break" { break }
+                i += 1
+            }
+            return "ok"
+        }
+
+        if tc == "str" {
+            let cnt = len(coll)
+            let i = 0
+            while i < cnt {
+                let fe = env_new(env)
+                env_define(fe, n[2], coll[i])
+                if n[3] != nil { env_define(fe, n[3], i) }
+                let st = exec_node(body, fe)
+                if st == "return" { return "return" }
+                if st == "break" { break }
+                i += 1
+            }
+            return "ok"
+        }
+
+        if tc == "map" {
+            for k, v in coll {
+                let fe = env_new(env)
+                env_define(fe, n[2], k)
+                if n[3] != nil { env_define(fe, n[3], v) }
+                let st = exec_node(body, fe)
+                if st == "return" { return "return" }
+                if st == "break" { break }
+            }
+            return "ok"
+        }
+
+        CUR_LINE = n[1]
+        die("cannot iterate over a " + tc)
+    }
+
+    if kind == "return" {
+        if n[2] != nil {
+            RETVAL = eval_node(n[2], env)
+        } else {
+            RETVAL = nil
+        }
+        return "return"
+    }
+
+    if kind == "break" { return "break" }
+    if kind == "continue" { return "continue" }
+
+    if kind == "exprstmt" {
+        eval_node(n[2], env)
+        return "ok"
+    }
+
+    if kind == "assign" {
+        eval_node(n, env)
+        return "ok"
+    }
+
+    if kind == "import" {
+        return exec_import(n, env)
+    }
+
+    CUR_LINE = n[1]
+    die("internal: unknown statement kind '" + kind + "'")
+    return "ok"
+}
+
+# ---------- imports ----------
+
+fn import_resolve(path, line) {
+    if len(path) > 0 and path[0] == "/" {
+        if exists(path) { return path }
+        CUR_LINE = line
+        die("import: cannot find '" + path +
+            "' — check the path; imports are relative to the importing script's folder")
+    }
+    let dir = dirname(CUR_FILE)
+    if dir != "" {
+        let cand = dir + "/" + path
+        if exists(cand) { return cand }
+    }
+    if exists(path) { return path }
+    let cwd = pwd()
+    let cand2 = cwd + "/" + path
+    if exists(cand2) { return cand2 }
+    CUR_LINE = line
+    die("import: cannot find '" + path +
+        "' — check the path; imports are relative to the importing script's folder")
+    return nil
+}
+
+fn exec_import(n, env) {
+    CUR_LINE = n[1]
+    let pv = eval_node(n[2], env)
+    if type(pv) != "str" {
+        CUR_LINE = n[1]
+        die("import expects a string path, got " + type(pv))
+    }
+    let resolved = import_resolve(pv, n[1])
+    let exports = nil
+    if resolved in IMPORT_CACHE {
+        exports = IMPORT_CACHE[resolved]
+    } else {
+        if resolved in IMPORT_STACK {
+            CUR_LINE = n[1]
+            die("circular import of '" + resolved + "'")
+        }
+        if len(IMPORT_STACK) >= 32 {
+            CUR_LINE = n[1]
+            die("imports nested too deeply")
+        }
+        push(IMPORT_STACK, resolved)
+        let src = read(resolved)
+        let save_file = CUR_FILE
+        CUR_FILE = resolved
+        let p = new_parser(lex(src))
+        let prog = parse_program(p)
+        if p.err != nil {
+            CUR_LINE = p.errline
+            die("syntax error: " + p.err)
+        }
+        let menv = env_new(GENV)
+        for s in prog[2] {
+            let st = exec_node(s, menv)
+            if st != "ok" { break }
+        }
+        CUR_FILE = save_file
+        pop(IMPORT_STACK)
+        exports = menv.vars
+        IMPORT_CACHE[resolved] = exports
+    }
+    let name = n[3]
+    if name == nil { name = import_stem(resolved) }
+    env_define(env, name, exports)
+    return "ok"
+}
+
+# ---------- driver ----------
+
+fn script_globals() {
+    let m = {}
+    for k, v in GENV.vars {
+        m[k] = v
+    }
+    return m
+}
+
+fn script_apply(f, arglist) {
+    return call_value(f, arglist, 0)
+}
+
+fn run_script(path, script_args) {
+    run_source(read(path), path, script_args)
+}
+
+fn run_source(src, path, script_args) {
+    let save_file = CUR_FILE
+    let save_genv = GENV
+    CUR_FILE = path
+    let p = new_parser(lex(src))
+    let prog = parse_program(p)
+    if p.err != nil {
+        CUR_LINE = p.errline
+        die("syntax error: " + p.err)
+    }
+    let genv = env_new(nil)
+    for k, v in HOST_GLOBALS {
+        if k == "args" or k == "program" { continue }
+        if k in INTERNAL_NAMES { continue }
+        genv.vars[k] = v
+    }
+    genv.vars["args"] = script_args
+    genv.vars["program"] = path
+    genv.vars["globals"] = script_globals
+    genv.vars["apply"] = script_apply
+    GENV = genv
+    for s in prog[2] {
+        let st = exec_node(s, genv)
+        if st != "ok" { break }
+    }
+    GENV = save_genv
+    CUR_FILE = save_file
+}
+
+# ---------- ast dump (dev tool) ----------
+
+fn ast_dump(n) {
+    let kind = n[0]
+    if kind == "int" or kind == "float" or kind == "str" or kind == "ident" or kind == "bool" {
+        return "(" + kind + " " + repr(n[2]) + ")"
+    }
+    if kind == "nil" { return "(nil)" }
+    if kind == "break" { return "(break)" }
+    if kind == "continue" { return "(continue)" }
+    if kind == "nop" { return "(nop)" }
+    if kind == "unop" { return "(" + n[2] + " " + ast_dump(n[3]) + ")" }
+    if kind == "binop" { return "(" + n[2] + " " + ast_dump(n[3]) + " " + ast_dump(n[4]) + ")" }
+    if kind == "range" { return "(range " + ast_dump(n[2]) + " " + ast_dump(n[3]) + ")" }
+    if kind == "dot" { return "(. " + ast_dump(n[2]) + " " + n[3] + ")" }
+    if kind == "index" { return "([] " + ast_dump(n[2]) + " " + ast_dump(n[3]) + ")" }
+    if kind == "call" {
+        let out = "(" + ast_dump(n[2])
+        for a in n[3] { out += " " + ast_dump(a) }
+        return out + ")"
+    }
+    if kind == "list" {
+        let out = "(list"
+        for a in n[2] { out += " " + ast_dump(a) }
+        return out + ")"
+    }
+    if kind == "map" {
+        let out = "(map"
+        let i = 0
+        while i < len(n[2]) {
+            out += " " + ast_dump(n[2][i]) + ":" + ast_dump(n[2][i + 1])
+            i += 2
+        }
+        return out + ")"
+    }
+    if kind == "istr" {
+        let out = "(istr"
+        for part in n[2] {
+            if part[0] == "s" {
+                out += " " + repr(part[1])
+            } else {
+                out += " " + ast_dump(part[1])
+            }
+        }
+        return out + ")"
+    }
+    if kind == "fn" {
+        let out = "(fn ["
+        let i = 0
+        while i < len(n[2]) {
+            if i > 0 { out += " " }
+            out += n[2][i]
+            i += 1
+        }
+        return out + "] " + ast_dump(n[3]) + ")"
+    }
+    if kind == "block" {
+        let out = "(block"
+        for s in n[2] { out += " " + ast_dump(s) }
+        return out + ")"
+    }
+    if kind == "let" {
+        let out = "(let " + n[2]
+        if n[3] != nil { out += " " + ast_dump(n[3]) }
+        return out + ")"
+    }
+    if kind == "fndecl" {
+        let out = "(fn " + n[2] + " ["
+        let i = 0
+        while i < len(n[3]) {
+            if i > 0 { out += " " }
+            out += n[3][i]
+            i += 1
+        }
+        return out + "] " + ast_dump(n[4]) + ")"
+    }
+    if kind == "if" {
+        let out = "(if " + ast_dump(n[2]) + " " + ast_dump(n[3])
+        if n[4] != nil { out += " " + ast_dump(n[4]) }
+        return out + ")"
+    }
+    if kind == "while" { return "(while " + ast_dump(n[2]) + " " + ast_dump(n[3]) + ")" }
+    if kind == "for" {
+        let out = "(for " + n[2]
+        if n[3] != nil { out += "," + n[3] }
+        return out + " in " + ast_dump(n[4]) + " " + ast_dump(n[5]) + ")"
+    }
+    if kind == "return" {
+        if n[2] != nil { return "(return " + ast_dump(n[2]) + ")" }
+        return "(return)"
+    }
+    if kind == "exprstmt" { return ast_dump(n[2]) }
+    if kind == "assign" { return "(" + n[2] + " " + ast_dump(n[3]) + " " + ast_dump(n[4]) + ")" }
+    if kind == "import" {
+        let out = "(import " + ast_dump(n[2])
+        if n[3] != nil { out += " as " + n[3] }
+        return out + ")"
+    }
+    return "(" + kind + ")"
+}
+
+# ---------- entry ----------
+
+# Everything this file defined itself, so scripts never see the interpreter's
+# guts in their namespace: globals() now minus the snapshot taken at the top.
+let INTERNAL_NAMES = []
+for k, v in globals() {
+    if not (k in HOST_GLOBALS) {
+        push(INTERNAL_NAMES, k)
+    }
+}
+
+fn usage() {
+    eprint("usage: vixen vixen.vix <script.vix> [args...]")
+    eprint("       vixen vixen.vix --lex <file>    dump tokens (dev)")
+    eprint("       vixen vixen.vix --ast <file>    dump the parse tree (dev)")
+    exit(2)
+}
+
+if len(args) == 0 {
+    usage()
+}
+if args[0] == "--lex" {
+    if len(args) < 2 { usage() }
+    for t in lex(read(args[1])) {
+        print(repr(t))
+    }
+    exit(0)
+}
+if args[0] == "--ast" {
+    if len(args) < 2 { usage() }
+    let savef = CUR_FILE
+    CUR_FILE = args[1]
+    let p = new_parser(lex(read(args[1])))
+    let prog = parse_program(p)
+    if p.err != nil {
+        CUR_LINE = p.errline
+        die("syntax error: " + p.err)
+    }
+    print(ast_dump(prog))
+    CUR_FILE = savef
+    exit(0)
+}
+if args[0] == "-e" {
+    if len(args) < 2 { usage() }
+    run_source(args[1], "-e", slice(args, 2, len(args)))
+    exit(0)
+}
+if args[0] == "--lex" or args[0] == "--ast" {
+    usage()
+}
+run_script(args[0], slice(args, 1, len(args)))

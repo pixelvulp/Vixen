@@ -134,10 +134,27 @@ vixen: backup.vix:5: undefined variable 'nmae' (declare it with: let nmae = ...)
 - [examples/](examples/) — runnable scripts, from FizzBuzz to a backup tool
 - [tests/all.vix](tests/all.vix) — the executable test suite
 
+## Vixen is written in Vixen
+
+Since 0.3, the language itself lives in **`vixen.vix`** — a complete Vixen
+interpreter (lexer, parser, evaluator) written in pure Vixen. The compiled
+binary is just the boot ROM that gets it running:
+
+```sh
+vixen vixen.vix script.vix       # run a script on the self-hosted interpreter
+vixen vixen.vix vixen.vix script.vix   # ...or one layer deeper
+```
+
+The full test suite passes on the self-hosted interpreter, and on two stacked
+copies of it. `vixen.c` remains only as the bootstrap runtime; every piece of
+the language — syntax, semantics, modules, pipes, interpolation — is defined
+in `vixen.vix`.
+
 ## Project layout
 
 ```
-vixen.c            the entire interpreter (lexer, parser, VM, stdlib)
+vixen.c            the bootstrap runtime (runs vixen.vix; also the fast path)
+vixen.vix          the Vixen interpreter, written in Vixen
 examples/          runnable example scripts
 tests/             test suite
 docs/REFERENCE.md  language reference
@@ -145,9 +162,10 @@ docs/REFERENCE.md  language reference
 
 ## Status
 
-Vixen is a v0.2 language: small, solid, and complete for scripting work.
-It already has string interpolation (`"hi {name}"`), pipes
-(`run("ps") | run("grep fox")`), and modules (`import "tools.vix" as tools`).
+Vixen is a v0.3 language: small, solid, and complete for scripting work.
+It has string interpolation (`"hi {name}"`), pipes
+(`run("ps") | run("grep fox")`), modules (`import "tools.vix" as tools`),
+and it is self-hosted: the interpreter is written in Vixen itself.
 Roadmap ideas: richer module metadata, pipeline sugar for lists.
 
 ## License
