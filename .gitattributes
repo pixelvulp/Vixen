@@ -1,0 +1,6 @@
+# Vixen source — the interpreter (vixen.vix) and all scripts
+*.vix linguist-language=Vixen
+*.vix linguist-detectable=true
+
+# generated files
+vixen_vix.h linguist-generated=true
