@@ -36,4 +36,11 @@ print(l[2])' 2>&1 | grep -q "last item is l\[-1\]"
 ./vixen -e 'let p = run("seq 1 5") | run("tail -1") | int()
 assert(p == 5)'
 
+echo "== self-hosted (vixen.vix) =="
+./vixen vixen.vix tests/all.vix
+./vixen vixen.vix examples/fizzbuzz.vix | head -3
+./vixen vixen.vix -e 'print("self-hosted", 40 + 2)' 2>/dev/null || true
+out=$(./vixen vixen.vix vixen.vix -e 'print("two layers", 40 + 2)' 2>/dev/null || true)
+[ "$out" = "two layers 42" ]
+
 echo "== all checks passed =="

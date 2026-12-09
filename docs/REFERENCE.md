@@ -25,6 +25,20 @@ A script with a shebang can be made executable:
 print("run me directly")
 ```
 
+## Running on Vixen itself
+
+Vixen is self-hosted: `vixen.vix` is a complete interpreter for the language,
+written in the language. The compiled binary boots it, and it runs scripts the
+same way the binary does — same syntax, same stdlib, same semantics:
+
+```sh
+vixen vixen.vix script.vix [args...]         # run a script on vixen.vix
+vixen vixen.vix vixen.vix script.vix         # run it on vixen.vix on vixen.vix
+vixen vixen.vix -e 'print("hi {1 + 1}")'     # -e works there too
+vixen vixen.vix --lex script.vix             # dev: dump tokens
+vixen vixen.vix --ast script.vix             # dev: dump the parse tree
+```
+
 ## Values
 
 | Type    | Examples                | Notes                                   |
@@ -264,6 +278,8 @@ type(x)  str(x)  repr(x)  int(x)  float(x)  bool(x)
 assert(cond, "message")   # runtime error when cond is falsy
 abs(n) floor(n) ceil(n) round(n) sqrt(n) pow(a, b) min(...) max(...)
 range(a) range(a, b) range(a, b, step)
+apply(f, args_list)   # call any function with a runtime-built argument list
+globals()             # snapshot of all global names as a map
 ```
 
 ## Errors
