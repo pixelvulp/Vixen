@@ -44,20 +44,22 @@ print("created " + out)
 
 ## Quick start
 
-Build it (any C compiler, nothing else needed):
+Build it (any C compiler, nothing else needed). The build embeds `vixen.vix`
+— the interpreter written in Vixen — into the binary as its boot ROM:
 
 ```sh
-cc -O2 -o vixen vixen.c -lm
+make
 ```
 
 Run it:
 
 ```sh
-./vixen examples/hello.vix          # run a script
+./vixen examples/hello.vix          # run a script (on vixen.vix, the Vixen-written interpreter)
 ./vixen examples/hello.vix Foxy     # script arguments land in `args`
+./vixen --native examples/hello.vix # same script on the built-in fast interpreter
 ./vixen -e 'print(1 + 2)'           # one-liners
 ./vixen                             # interactive shell (REPL)
-make test                           # run the test suite
+make test                           # run the test suite on both interpreters
 ```
 
 Install it on your `PATH` and every `.vix` script with a shebang becomes a
@@ -137,18 +139,20 @@ vixen: backup.vix:5: undefined variable 'nmae' (declare it with: let nmae = ...)
 ## Vixen is written in Vixen
 
 Since 0.3, the language itself lives in **`vixen.vix`** — a complete Vixen
-interpreter (lexer, parser, evaluator) written in pure Vixen. The compiled
-binary is just the boot ROM that gets it running:
+interpreter (lexer, parser, evaluator) written in pure Vixen. Scripts run on
+it **by default**: the compiled binary is the boot ROM that gets it running,
+and the fox hints ("did you mean...") live in `vixen.vix` too.
 
 ```sh
-vixen vixen.vix script.vix       # run a script on the self-hosted interpreter
-vixen vixen.vix vixen.vix script.vix   # ...or one layer deeper
+vixen script.vix                 # default: the self-hosted interpreter
+vixen vixen.vix script.vix       # explicit — and it can run itself, one layer deeper
+vixen --native script.vix        # the built-in fast interpreter, when you want speed
 ```
 
-The full test suite passes on the self-hosted interpreter, and on two stacked
-copies of it. `vixen.c` remains only as the bootstrap runtime; every piece of
-the language — syntax, semantics, modules, pipes, interpolation — is defined
-in `vixen.vix`.
+The full test suite passes on the self-hosted interpreter and on two stacked
+copies of it. Every piece of the language — syntax, semantics, modules, pipes,
+interpolation — is defined in `vixen.vix`; `vixen.c` is only the bootstrap
+runtime (and the fast path behind `--native`).
 
 ## Project layout
 

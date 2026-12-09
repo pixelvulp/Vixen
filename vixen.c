@@ -24,6 +24,10 @@
 #define ARENA_BLOCK (1 << 16)
 #define MAX_DEPTH 5000
 
+#ifdef VIXEN_VIX_EMBEDDED
+#include "vixen_vix.h"
+#endif
+
 typedef struct VM VM;
 typedef struct Env Env;
 typedef struct Node Node;
@@ -3285,14 +3289,61 @@ static void usage(FILE *out, int friendly) {
         "Vixen " VIX_VERSION " — a friendly fox of a scripting language\n"
         "\n"
         "usage:\n"
-        "  vixen <script.vix> [args...]   run a script\n"
-        "  vixen -e '<code>'              run a line of code\n"
-        "  vixen                          start the interactive shell\n"
+        "  vixen <script.vix> [args...]     run a script (on vixen.vix, the interpreter written in Vixen)\n"
+        "  vixen --native <script.vix>      run it on the built-in fast interpreter\n"
+        "  vixen -e '<code>'                run a line of code\n"
+        "  vixen                            start the interactive shell\n"
         "\n"
         "options:\n"
         "  -h, --help    show this help\n"
         "  --version     show the version\n",
         out);
+}
+
+/* Locate the boot ROM: vixen.vix, the interpreter written in Vixen.
+ * Search order: next to the executable, the working directory, then the copy
+ * embedded at build time. Returns a malloc'd source buffer or NULL. */
+static char *boot_rom(const char *argv0, const char **rom_name) {
+    char path[4096];
+    const char *slash = strrchr(argv0, '/');
+    if (slash) {
+        size_t dlen = (size_t)(slash - argv0);
+        if (dlen + sizeof("/vixen.vix") < sizeof path) {
+            memcpy(path, argv0, dlen);
+            memcpy(path + dlen, "/vixen.vix", sizeof("/vixen.vix"));
+            if (access(path, R_OK) == 0) {
+                long len;
+                *rom_name = "vixen.vix";
+                return read_file_or_die(path, &len);
+            }
+        }
+    }
+    if (access("vixen.vix", R_OK) == 0) {
+        long len;
+        *rom_name = "vixen.vix";
+        return read_file_or_die("vixen.vix", &len);
+    }
+#ifdef VIXEN_VIX_EMBEDDED
+    {
+        size_t n = sizeof VIXEN_ROM;
+        char *buf = malloc(n);
+        if (buf) {
+            memcpy(buf, VIXEN_ROM, n);
+            *rom_name = "<vixen.vix>";
+            return buf;
+        }
+    }
+#endif
+    return NULL;
+}
+
+/* Run the boot ROM with a prepared argument list; returns the exit code. */
+static int boot_and_run(VM *vm, const char *rom_name, char **argv, int argc,
+                        char *rom) {
+    set_args_globals(vm, rom_name, argv, argc);
+    int rc = run_source(vm, rom_name, rom);
+    free(rom);
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -3303,7 +3354,9 @@ int main(int argc, char **argv) {
 
     const char *eval_code = NULL;
     const char *file = NULL;
+    const char *unknown_opt = NULL;
     int file_idx = -1;
+    int native = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!file && !eval_code) {
@@ -3315,6 +3368,10 @@ int main(int argc, char **argv) {
                 printf("Vixen %s\n", VIX_VERSION);
                 return 0;
             }
+            if (strcmp(argv[i], "--native") == 0) {
+                native = 1;
+                continue;
+            }
             if (strcmp(argv[i], "-e") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "vixen: -e needs a piece of code\n");
@@ -3325,15 +3382,48 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (argv[i][0] == '-' && argv[i][1]) {
-                fprintf(stderr, "vixen: unknown option '%s'\n", argv[i]);
-                usage(stderr, 1);
-                return 2;
+                unknown_opt = argv[i];
+                break;
             }
         }
         if (!file) {
             file = argv[i];
             file_idx = i;
         }
+    }
+
+    /* Everything else — including unknown options like --lex/--ast — belongs
+     * to the ROM's CLI, so it hands the whole command line to vixen.vix. */
+    if (unknown_opt && !native) {
+        const char *rom_name = NULL;
+        char *rom = boot_rom(argv[0], &rom_name);
+        if (rom) return boot_and_run(vm, rom_name, argv + 1, argc - 1, rom);
+    }
+    if (unknown_opt) {
+        fprintf(stderr, "vixen: unknown option '%s'\n", unknown_opt);
+        usage(stderr, 1);
+        return 2;
+    }
+    if (file && !native) {
+        const char *rom_name = NULL;
+        char *rom = boot_rom(argv[0], &rom_name);
+        if (rom)
+            return boot_and_run(vm, rom_name, argv + file_idx,
+                                argc - file_idx, rom);
+        fprintf(stderr,
+                "~^._.^~  vixen.vix not found — using the built-in fast interpreter\n");
+    }
+    if (eval_code && !native) {
+        const char *rom_name = NULL;
+        char *rom = boot_rom(argv[0], &rom_name);
+        if (rom) {
+            char *bootargs[2];
+            bootargs[0] = (char *)"-e";
+            bootargs[1] = (char *)eval_code;
+            return boot_and_run(vm, rom_name, bootargs, 2, rom);
+        }
+        fprintf(stderr,
+                "~^._.^~  vixen.vix not found — using the built-in fast interpreter\n");
     }
 
     if (file) {
