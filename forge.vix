@@ -1,0 +1,49 @@
+# forge.vix — forge a standalone Linux x86-64 executable, in pure Vixen.
+#
+# No assembler, no linker, no compiler, no other language: this program
+# writes the machine bytes itself — ELF headers, program header, machine
+# code and all — and hands you a binary that runs on bare Linux:
+#
+#     vixen forge.vix hello "forged by vixen"
+#     ./hello
+#
+# This is the independence proof: Vixen does not need a toolchain to
+# produce a native program. The byte builders and the ELF layout live in
+# elf.vix, shared with compile.vix — the compiler forges through them too.
+
+import "elf.vix" as elf
+
+# ---------- the forged program ----------
+#
+# write(1, msg, len); exit(0) — as raw machine code.
+
+fn forge_program(message) {
+    let msg = message + elf.u8(10)
+    let code = elf.mov_r32_imm(0, 1)            # mov rax, 1   (sys_write)
+    code += elf.mov_r32_imm(7, 1)               # mov rdi, 1   (stdout)
+    code += elf.mov_r64_imm(6, 0)               # mov rsi, msg (patched below)
+    code += elf.mov_r32_imm(2, len(msg))        # mov rdx, len
+    code += elf.syscall()
+    code += elf.mov_r32_imm(0, 60)              # mov rax, 60  (sys_exit)
+    code += elf.xor_r32(7, 7)                   # xor rdi, rdi (status 0)
+    code += elf.syscall()
+
+    # patch the message address into the mov rsi, imm64
+    # (2 bytes: REX 0x48 + opcode 0xbe, then the 8-byte immediate)
+    let msg_addr = elf.CODE_VADDR + len(code)
+    let patched = slice(code, 0, 12) + elf.u64(msg_addr) + slice(code, 20, len(code))
+    return patched + msg
+}
+
+# ---------- driver ----------
+
+let out = "hello"
+if len(args) > 0 { out = args[0] }
+let message = "Hello from pure Vixen! ~^._.^~"
+if len(args) > 1 { message = args[1] }
+
+let body = forge_program(message)
+let image = elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(body)) + body
+write_file(out, image)
+chmod(out, 493)   # 0755
+print("forged " + out + " (" + str(elf.CODE_OFF + len(body)) + " bytes) — run it: ./" + out)
