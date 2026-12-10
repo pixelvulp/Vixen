@@ -1,0 +1,145 @@
+# forge.vix — forge a standalone Linux x86-64 executable, in pure Vixen.
+#
+# No assembler, no linker, no compiler, no other language: this program
+# writes the machine bytes itself — ELF headers, program header, machine
+# code and all — and hands you a binary that runs on bare Linux:
+#
+#     vixen forge.vix hello "forged by vixen"
+#     ./hello
+#
+# This is the independence proof: Vixen does not need a toolchain to
+# produce a native program.
+
+# ---------- little-endian byte builders ----------
+
+fn u8(n) {
+    return byte(n)
+}
+
+fn u16(n) {
+    let s = ""
+    let i = 0
+    while i < 2 {
+        s += byte(n % 256)
+        n = floor(n / 256)
+        i += 1
+    }
+    return s
+}
+
+fn u32(n) {
+    let s = ""
+    let i = 0
+    while i < 4 {
+        s += byte(n % 256)
+        n = floor(n / 256)
+        i += 1
+    }
+    return s
+}
+
+fn u64(n) {
+    let s = ""
+    let i = 0
+    while i < 8 {
+        s += byte(n % 256)
+        n = floor(n / 256)
+        i += 1
+    }
+    return s
+}
+
+# ---------- x86-64 instruction builders ----------
+#
+# Register numbers follow the instruction encoding:
+# rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6 rdi=7
+
+fn mov_r32_imm(reg, imm) {
+    return byte(184 + reg) + u32(imm)
+}
+
+fn mov_r64_imm(reg, imm) {
+    return byte(72) + byte(184 + reg) + u64(imm)
+}
+
+fn xor_r32(a, b) {
+    return byte(49) + byte(192 + a * 8 + b)
+}
+
+fn syscall() {
+    return byte(15) + byte(5)
+}
+
+# ---------- ELF64 layout ----------
+
+let EHDR_SIZE = 64
+let PHDR_SIZE = 56
+let CODE_OFF = EHDR_SIZE + PHDR_SIZE
+let BASE = 4194304
+let CODE_VADDR = BASE + CODE_OFF
+
+fn elf_headers(entry, filesz) {
+    # ELF header
+    let e = u8(127) + u8(69) + u8(76) + u8(70)
+    e += u8(2) + u8(1) + u8(1) + u8(0)          # 64-bit, little-endian, v1, SysV
+    e += u8(0) + u8(0) + u8(0) + u8(0)          # padding
+    e += u8(0) + u8(0) + u8(0) + u8(0)
+    e += u16(2)                                 # e_type: ET_EXEC
+    e += u16(62)                              # e_machine: x86-64
+    e += u32(1)                                 # e_version
+    e += u64(entry)                             # e_entry
+    e += u64(EHDR_SIZE)                         # e_phoff
+    e += u64(0)                                 # e_shoff
+    e += u32(0)                                 # e_flags
+    e += u16(EHDR_SIZE)                         # e_ehsize
+    e += u16(PHDR_SIZE)                         # e_phentsize
+    e += u16(1)                                 # e_phnum
+    e += u16(0) + u16(0) + u16(0)               # e_shentsize, e_shnum, e_shstrndx
+
+    # program header: one readable+executable LOAD covering the whole file
+    let p = u32(1)                              # p_type: PT_LOAD
+    p += u32(5)                                 # p_flags: R + X
+    p += u64(0)                                 # p_offset
+    p += u64(BASE)                              # p_vaddr
+    p += u64(BASE)                              # p_paddr
+    p += u64(filesz)                            # p_filesz
+    p += u64(filesz)                            # p_memsz
+    p += u64(4096)                            # p_align
+
+    return e + p
+}
+
+# ---------- the forged program ----------
+#
+# write(1, msg, len); exit(0) — as raw machine code.
+
+fn forge_program(message) {
+    let msg = message + byte(10)
+    let code = mov_r32_imm(0, 1)                # mov rax, 1   (sys_write)
+    code += mov_r32_imm(7, 1)                   # mov rdi, 1   (stdout)
+    code += mov_r64_imm(6, 0)                   # mov rsi, msg (patched below)
+    code += mov_r32_imm(2, len(msg))            # mov rdx, len
+    code += syscall()
+    code += mov_r32_imm(0, 60)                  # mov rax, 60  (sys_exit)
+    code += xor_r32(7, 7)                       # xor rdi, rdi (status 0)
+    code += syscall()
+
+    # patch the message address into the mov rsi, imm64
+    # (2 bytes: REX 0x48 + opcode 0xbe, then the 8-byte immediate)
+    let msg_addr = CODE_VADDR + len(code)
+    let patched = slice(code, 0, 12) + u64(msg_addr) + slice(code, 20, len(code))
+    return patched + msg
+}
+
+# ---------- driver ----------
+
+let out = "hello"
+if len(args) > 0 { out = args[0] }
+let message = "Hello from pure Vixen! ~^._.^~"
+if len(args) > 1 { message = args[1] }
+
+let body = forge_program(message)
+let image = elf_headers(CODE_VADDR, CODE_OFF + len(body)) + body
+write_file(out, image)
+run("chmod +x " + out)
+print("forged " + out + " (" + str(CODE_OFF + len(body)) + " bytes) — run it: ./" + out)

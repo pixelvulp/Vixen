@@ -2324,6 +2324,15 @@ static Value b_chr(VM *vm, Value *args, int argc) {
     return vstrn(vm, buf, n);
 }
 
+/* byte(n) — one raw byte 0..255 (chr() produces UTF-8 text, not bytes) */
+static Value b_byte(VM *vm, Value *args, int argc) {
+    need_args(vm, argc, 1, 1, "byte");
+    long long c = arg_int(vm, args, "byte", 0);
+    if (c < 0 || c > 255) vix_err(vm, vm->line, "byte() out of range (0..255)");
+    char buf[1] = { (char)c };
+    return vstrn(vm, buf, 1);
+}
+
 static Value b_ord(VM *vm, Value *args, int argc) {
     need_args(vm, argc, 1, 1, "ord");
     Str *s = arg_str(vm, args, "ord", 0);
@@ -3148,7 +3157,7 @@ static Value b_globals(VM *vm, Value *args, int argc) {
 static const struct { const char *name; Builtin fn; } BUILTINS[] = {
     {"print", b_print}, {"write", b_write}, {"eprint", b_eprint}, {"ewrite", b_ewrite},
     {"len", b_len}, {"type", b_type}, {"str", b_str}, {"repr", b_repr},
-    {"int", b_int}, {"float", b_float}, {"bool", b_bool}, {"chr", b_chr}, {"ord", b_ord},
+    {"int", b_int}, {"float", b_float}, {"bool", b_bool}, {"chr", b_chr}, {"ord", b_ord}, {"byte", b_byte},
     {"abs", b_abs}, {"floor", b_floor}, {"ceil", b_ceil}, {"round", b_round},
     {"sqrt", b_sqrt}, {"pow", b_pow}, {"min", b_min}, {"max", b_max},
     {"range", b_range},

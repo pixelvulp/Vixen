@@ -154,11 +154,33 @@ copies of it. Every piece of the language — syntax, semantics, modules, pipes,
 interpolation — is defined in `vixen.vix`; `vixen.c` is only the bootstrap
 runtime (and the fast path behind `--native`).
 
+## Independence roadmap
+
+Vixen's goal is to need no other language — not even C, forever. The path:
+
+1. **Interpreter in Vixen** ✅ — `vixen.vix` defines the whole language; C is
+   only the boot ROM that runs it.
+2. **Executables from pure Vixen** ✅ — `forge.vix` writes ELF64 headers and
+   x86-64 machine code byte by byte and produces a standalone Linux binary.
+   No assembler, no linker, no compiler toolchain:
+
+   ```sh
+   vixen forge.vix hello "forged by vixen"
+   ./hello
+   ```
+
+3. **Microkernel runtime** — shrink `vixen.c` to a tiny syscall shim and move
+   the whole stdlib into `vixen.vix`.
+4. **Self-compilation** — a compiler for Vixen, written in Vixen, targeting
+   `forge.vix`'s emitter, able to compile `vixen.vix` itself. From then on,
+   the boot ROM is a historical artifact: Vixen builds Vixen.
+
 ## Project layout
 
 ```
 vixen.c            the bootstrap runtime (runs vixen.vix; also the fast path)
 vixen.vix          the Vixen interpreter, written in Vixen
+forge.vix          forges standalone ELF64 executables from pure Vixen
 examples/          runnable example scripts
 tests/             test suite
 docs/REFERENCE.md  language reference
