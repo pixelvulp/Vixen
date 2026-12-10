@@ -1,9 +1,0 @@
-# compiled by compile.vix into a native x86-64 executable
-fn main() {
-    print(1 + 2 * 3)
-    print((1 + 2) * 3)
-    print(10 / 3)
-    print(10 % 3)
-    print(-5 + 2)
-    print(2 * 3 + 4 * 5)
-}
