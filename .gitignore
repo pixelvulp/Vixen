@@ -1,0 +1,4 @@
+vixen
+*.o
+*.tar.gz
+vixen_vix.h
