@@ -151,8 +151,9 @@ vixen --native script.vix        # the built-in fast interpreter, when you want 
 
 The full test suite passes on the self-hosted interpreter and on two stacked
 copies of it. Every piece of the language — syntax, semantics, modules, pipes,
-interpolation — is defined in `vixen.vix`; `vixen.c` is only the bootstrap
-runtime (and the fast path behind `--native`).
+interpolation — is defined in `vixen.vix`; and since 0.4 the standard library
+is `stdlib.vix`, also in Vixen. `vixen.c` is only the microkernel that boots
+them (and the fast path behind `--native`).
 
 ## Independence roadmap
 
@@ -169,8 +170,13 @@ Vixen's goal is to need no other language — not even C, forever. The path:
    ./hello
    ```
 
-3. **Microkernel runtime** — shrink `vixen.c` to a tiny syscall shim and move
-   the whole stdlib into `vixen.vix`.
+3. **Microkernel runtime** ✅ — `vixen.c` is now a microkernel: the VM plus
+   `$`-primitives at the syscall boundary (files, processes, time, bytes).
+   The whole standard library is **`stdlib.vix`** — the string functions, the
+   sorting, the searching, all written in Vixen — and it runs as a prelude on
+   the kernel, so scripts, the REPL and the interpreter all inherit it. The
+   `$`-primitives are unreachable from scripts: the interpreter filters them
+   out of every script's globals, and its lexer refuses `$` outright.
 4. **Self-compilation** — a compiler for Vixen, written in Vixen, targeting
    `forge.vix`'s emitter, able to compile `vixen.vix` itself. From then on,
    the boot ROM is a historical artifact: Vixen builds Vixen.
@@ -178,8 +184,9 @@ Vixen's goal is to need no other language — not even C, forever. The path:
 ## Project layout
 
 ```
-vixen.c            the bootstrap runtime (runs vixen.vix; also the fast path)
+vixen.c            the microkernel: VM + $-primitives at the syscall boundary
 vixen.vix          the Vixen interpreter, written in Vixen
+stdlib.vix         the standard library, written in Vixen (runs on the kernel)
 forge.vix          forges standalone ELF64 executables from pure Vixen
 examples/          runnable example scripts
 tests/             test suite
@@ -188,10 +195,10 @@ docs/REFERENCE.md  language reference
 
 ## Status
 
-Vixen is a v0.3 language: small, solid, and complete for scripting work.
+Vixen is a v0.4 language: small, solid, and complete for scripting work.
 It has string interpolation (`"hi {name}"`), pipes
 (`run("ps") | run("grep fox")`), modules (`import "tools.vix" as tools`),
-and it is self-hosted: the interpreter is written in Vixen itself.
+and it is self-hosted: the interpreter and the standard library are written in Vixen itself.
 Roadmap ideas: richer module metadata, pipeline sugar for lists.
 
 ## License

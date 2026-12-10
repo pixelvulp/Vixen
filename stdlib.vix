@@ -1,0 +1,359 @@
+# stdlib.vix — the Vixen standard library, written in Vixen.
+#
+# The compiled `vixen` binary is a microkernel: a VM plus a set of `$`-primitives
+# that sit at the syscall boundary (files, processes, time, bytes, numbers).
+# Everything else — every line of actual library logic — lives here, in Vixen.
+#
+# The runtime runs this file as a prelude at startup, so the standard library
+# is loaded for scripts, the REPL and the interpreter alike. The `$`-names are
+# unreachable from scripts: the host lexer accepts them, but the interpreter
+# (vixen.vix) filters them out of every script's globals.
+
+# ---------- kernel wrappers ----------
+# Thin public names for the $-primitives. The logic stays in the kernel; these
+# exist so user code can call `len(x)` instead of `x` being spelled `$len`.
+
+fn len(x) { return $len(x) }
+fn type(x) { return $type(x) }
+fn str(x) { return $str(x) }
+fn repr(x) { return $repr(x) }
+fn int(x) { return $int(x) }
+fn float(x) { return $float(x) }
+fn chr(n) { return $chr(n) }
+fn ord(c) { return $ord(c) }
+fn byte(n) { return $byte(n) }
+fn sqrt(x) { return $sqrt(x) }
+fn pow(a, b) { return $pow(a, b) }
+fn insert(l, i, v) { return $insert(l, i, v) }
+fn del(m, k) { return $del(m, k) }
+fn read(path) { return $read(path) }
+fn write_file(path, data) { return $write_file(path, data) }
+fn append_file(path, data) { return $append_file(path, data) }
+fn exists(path) { return $exists(path) }
+fn is_file(path) { return $is_file(path) }
+fn is_dir(path) { return $is_dir(path) }
+fn ls(path) { return $ls(path) }
+fn mkdir(path) { return $mkdir(path) }
+fn rm(path) { return $rm(path) }
+fn move(a, b) { return $move(a, b) }
+fn copy(a, b) { return $copy(a, b) }
+fn cd(path) { return $cd(path) }
+fn pwd() { return $pwd() }
+fn setenv(name, val) { return $setenv(name, val) }
+fn sleep(sec) { return $sleep(sec) }
+fn time() { return $time() }
+fn date(fmt) { return $date(fmt) }
+fn rand(n) { return $rand(n) }
+fn apply(f, arglist) { return $apply(f, arglist) }
+fn globals() { return $globals() }
+
+# ---------- argument checks ----------
+# The kernel raises proper Vixen errors through $err, which keeps the REPL
+# alive and lets the hint system work, so the library uses it for all of
+# its own error reporting too.
+
+fn _want_str(v, who) {
+    if type(v) != "str" {
+        $err(who + "() expects a string, got " + type(v))
+    }
+}
+
+fn _want_list(v, who) {
+    if type(v) != "list" {
+        $err(who + "() expects a list, got " + type(v))
+    }
+}
+
+# ---------- numbers ----------
+
+fn bool(x) {
+    if x { return true }
+    return false
+}
+
+fn abs(x) {
+    if x < 0 { return -x }
+    return x
+}
+
+# The kernel's $int() truncates toward zero; floor and ceil fix up the sign.
+fn floor(x) {
+    let t = $int(x)
+    if x < 0 and x != t { return t - 1 }
+    return t
+}
+
+fn ceil(x) {
+    let t = $int(x)
+    if x > 0 and x != t { return t + 1 }
+    return t
+}
+
+# Half away from zero, like the kernel's rounding.
+fn round(x) {
+    if x >= 0 { return floor(x + 0.5) }
+    return ceil(x - 0.5)
+}
+
+# ---------- lists ----------
+
+fn reverse(l) {
+    _want_list(l, "reverse")
+    let i = 0
+    let j = len(l) - 1
+    while i < j {
+        let t = l[i]
+        l[i] = l[j]
+        l[j] = t
+        i += 1
+        j -= 1
+    }
+    return l
+}
+
+# Insertion sort — small, stable, and easy to read. The kernel's ordering:
+# numbers compare numerically, strings byte-wise, lists element by element,
+# and anything else falls back to the type order nil, bool, int, float, str,
+# list, map, fn.
+fn _rank(t) {
+    if t == "nil" { return 0 }
+    if t == "bool" { return 1 }
+    if t == "int" { return 2 }
+    if t == "float" { return 3 }
+    if t == "str" { return 4 }
+    if t == "list" { return 5 }
+    if t == "map" { return 6 }
+    return 7
+}
+
+fn _cmp(a, b) {
+    let ta = type(a)
+    let tb = type(b)
+    if ta == "int" or ta == "float" {
+        if tb == "int" or tb == "float" {
+            if a < b { return -1 }
+            if a > b { return 1 }
+            return 0
+        }
+    }
+    if ta == tb {
+        if ta == "str" {
+            if a < b { return -1 }
+            if a > b { return 1 }
+            return 0
+        }
+        if ta == "list" {
+            let n = len(a)
+            let m = len(b)
+            let i = 0
+            while i < n and i < m {
+                let c = _cmp(a[i], b[i])
+                if c != 0 { return c }
+                i += 1
+            }
+            if n < m { return -1 }
+            if n > m { return 1 }
+            return 0
+        }
+    }
+    let ra = _rank(ta)
+    let rb = _rank(tb)
+    if ra < rb { return -1 }
+    if ra > rb { return 1 }
+    return 0
+}
+
+fn sort(l) {
+    _want_list(l, "sort")
+    let n = len(l)
+    let i = 1
+    while i < n {
+        let v = l[i]
+        let j = i - 1
+        while j >= 0 and _cmp(l[j], v) > 0 {
+            l[j + 1] = l[j]
+            j -= 1
+        }
+        l[j + 1] = v
+        i += 1
+    }
+    return l
+}
+
+# ---------- searching ----------
+
+# Byte-wise substring search, matching the kernel's own.
+fn _find_sub(s, sub) {
+    let n = len(s)
+    let m = len(sub)
+    if m == 0 { return 0 }
+    if m > n { return -1 }
+    let i = 0
+    while i <= n - m {
+        if slice(s, i, i + m) == sub { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn find(hay, needle) {
+    if type(hay) == "str" {
+        _want_str(needle, "find")
+        return _find_sub(hay, needle)
+    }
+    if type(hay) == "list" {
+        let i = 0
+        let n = len(hay)
+        while i < n {
+            if hay[i] == needle { return i }
+            i += 1
+        }
+        return -1
+    }
+    $err("find() expects a string or list, got " + type(hay))
+}
+
+fn contains(hay, needle) {
+    if type(hay) == "str" {
+        _want_str(needle, "contains")
+        return _find_sub(hay, needle) >= 0
+    }
+    if type(hay) == "list" {
+        return find(hay, needle) >= 0
+    }
+    if type(hay) == "map" {
+        return has(hay, needle)
+    }
+    $err("contains() expects a string, list or map, got " + type(hay))
+}
+
+# ---------- strings ----------
+
+fn split(s, sep) {
+    _want_str(s, "split")
+    _want_str(sep, "split")
+    let out = []
+    let m = len(sep)
+    if m == 0 {
+        let i = 0
+        let n = len(s)
+        while i < n {
+            push(out, slice(s, i, i + 1))
+            i += 1
+        }
+        return out
+    }
+    let rest = s
+    while true {
+        let idx = _find_sub(rest, sep)
+        if idx < 0 { break }
+        push(out, slice(rest, 0, idx))
+        rest = slice(rest, idx + m, len(rest))
+    }
+    push(out, rest)
+    return out
+}
+
+fn join(l, sep) {
+    _want_list(l, "join")
+    _want_str(sep, "join")
+    let out = ""
+    let i = 0
+    let n = len(l)
+    while i < n {
+        if i > 0 { out = out + sep }
+        out = out + str(l[i])
+        i += 1
+    }
+    return out
+}
+
+fn upper(s) {
+    _want_str(s, "upper")
+    let out = ""
+    for c in s {
+        if c >= "a" and c <= "z" {
+            out = out + chr(ord(c) - 32)
+        } else {
+            out = out + c
+        }
+    }
+    return out
+}
+
+fn lower(s) {
+    _want_str(s, "lower")
+    let out = ""
+    for c in s {
+        if c >= "A" and c <= "Z" {
+            out = out + chr(ord(c) + 32)
+        } else {
+            out = out + c
+        }
+    }
+    return out
+}
+
+fn replace(s, from, to) {
+    _want_str(s, "replace")
+    _want_str(from, "replace")
+    _want_str(to, "replace")
+    if from == "" {
+        $err("replace() pattern cannot be empty")
+    }
+    let out = ""
+    let rest = s
+    let m = len(from)
+    while true {
+        let idx = _find_sub(rest, from)
+        if idx < 0 { break }
+        out = out + slice(rest, 0, idx) + to
+        rest = slice(rest, idx + m, len(rest))
+    }
+    return out + rest
+}
+
+fn starts(s, p) {
+    _want_str(s, "starts")
+    _want_str(p, "starts")
+    let m = len(p)
+    if len(s) < m { return false }
+    return slice(s, 0, m) == p
+}
+
+fn ends(s, p) {
+    _want_str(s, "ends")
+    _want_str(p, "ends")
+    let n = len(s)
+    let m = len(p)
+    if n < m { return false }
+    return slice(s, n - m, n) == p
+}
+
+# ---------- maps ----------
+
+fn keys(m) {
+    if type(m) != "map" {
+        $err("keys() expects a map, got " + type(m))
+    }
+    let out = []
+    for k, v in m {
+        push(out, k)
+    }
+    return out
+}
+
+fn values(m) {
+    if type(m) != "map" {
+        $err("values() expects a map, got " + type(m))
+    }
+    let out = []
+    for k, v in m {
+        push(out, v)
+    }
+    return out
+}
+
+fn has(m, k) {
+    return k in m
+}

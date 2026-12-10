@@ -3,8 +3,8 @@ CFLAGS ?= -O2 -Wall -Wextra -std=c11
 
 all: vixen
 
-vixen: vixen.c vixen.vix tools/mkrom.sh
-	tools/mkrom.sh vixen.vix vixen_vix.h
+vixen: vixen.c vixen.vix stdlib.vix tools/mkrom.sh
+	tools/mkrom.sh vixen.vix stdlib.vix vixen_vix.h
 	$(CC) $(CFLAGS) -DVIXEN_VIX_EMBEDDED -o vixen vixen.c -lm
 
 test: vixen
