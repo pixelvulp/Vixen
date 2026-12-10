@@ -34,6 +34,7 @@ fn is_file(path) { return $is_file(path) }
 fn is_dir(path) { return $is_dir(path) }
 fn ls(path) { return $ls(path) }
 fn mkdir(path) { return $mkdir(path) }
+fn chmod(path, mode) { return $chmod(path, mode) }
 fn rm(path) { return $rm(path) }
 fn move(a, b) { return $move(a, b) }
 fn copy(a, b) { return $copy(a, b) }

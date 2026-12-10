@@ -2650,6 +2650,15 @@ static Value b_mkdir(VM *vm, Value *args, int argc) {
     return v_nil();
 }
 
+static Value b_chmod(VM *vm, Value *args, int argc) {
+    need_args(vm, argc, 2, 2, "chmod");
+    Str *path = arg_str(vm, args, "chmod", 0);
+    long long mode = arg_int(vm, args, "chmod", 1);
+    if (chmod(path->chars, (mode_t)mode) != 0)
+        vix_err(vm, vm->line, "chmod: cannot change '%s': %s", path->chars, strerror(errno));
+    return v_nil();
+}
+
 static Value b_rm(VM *vm, Value *args, int argc) {
     need_args(vm, argc, 1, 1, "rm");
     Str *path = arg_str(vm, args, "rm", 0);
@@ -3007,7 +3016,7 @@ static const struct { const char *name; Builtin fn; } BUILTINS[] = {
     {"$insert", b_insert}, {"$del", b_del},
     {"$read", b_read}, {"$write_file", b_write_file}, {"$append_file", b_append_file},
     {"$exists", b_exists}, {"$is_file", b_is_file}, {"$is_dir", b_is_dir},
-    {"$ls", b_ls}, {"$mkdir", b_mkdir}, {"$rm", b_rm}, {"$move", b_move}, {"$copy", b_copy},
+    {"$ls", b_ls}, {"$mkdir", b_mkdir}, {"$chmod", b_chmod}, {"$rm", b_rm}, {"$move", b_move}, {"$copy", b_copy},
     {"$cd", b_cd}, {"$pwd", b_pwd}, {"$setenv", b_setenv}, {"$sleep", b_sleep},
     {"$time", b_time}, {"$date", b_date}, {"$rand", b_rand},
     {"$apply", b_apply}, {"$globals", b_globals},

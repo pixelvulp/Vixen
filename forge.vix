@@ -45,5 +45,5 @@ if len(args) > 1 { message = args[1] }
 let body = forge_program(message)
 let image = elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(body)) + body
 write_file(out, image)
-run("chmod +x " + out)
+chmod(out, 493)   # 0755
 print("forged " + out + " (" + str(elf.CODE_OFF + len(body)) + " bytes) — run it: ./" + out)
