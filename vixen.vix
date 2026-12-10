@@ -14,7 +14,7 @@
 # Snapshot the runtime's primitives before this file defines anything.
 let HOST_GLOBALS = globals()
 
-let VERSION = "0.4.0-vix"
+let VERSION = "0.5.0-vix"
 
 # ---------- state ----------
 

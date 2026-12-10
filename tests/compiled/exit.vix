@@ -1,0 +1,4 @@
+fn main() {
+    print(7 * 6)
+    return 3
+}
