@@ -1,0 +1,25 @@
+#!/usr/bin/env vixen
+# backup.vix <folder> — tar up a folder with a timestamped name
+# run: vixen examples/backup.vix examples
+
+if len(args) < 1 {
+    eprint("usage: vixen backup.vix <folder>")
+    exit(1)
+}
+
+let src = args[0]
+if not exists(src) {
+    eprint("backup: no such file or folder: {src}")
+    exit(1)
+}
+
+let stamp = date("%Y%m%d-%H%M%S")
+let out = src.trim("/") + "-" + stamp + ".tar.gz"
+
+let r = run("tar -czf {out} {src}")
+if r.code != 0 {
+    eprint("backup failed: {r.err}")
+    exit(r.code)
+}
+
+print("created {out}")
