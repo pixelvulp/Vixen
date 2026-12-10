@@ -1,0 +1,8 @@
+# hello.vix — your first Vixen script
+# run: vixen examples/hello.vix Foxy
+
+let name = "world"
+if len(args) > 0 {
+    name = args[0]
+}
+print("Hello, " + name + "! ~^._.^~")
