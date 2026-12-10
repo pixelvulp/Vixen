@@ -28,10 +28,17 @@ print("run me directly")
 ## Running on Vixen itself
 
 Vixen is self-hosted: `vixen.vix` is a complete interpreter for the language,
-written in the language. **Scripts run on it by default** — the compiled
-binary boots it (from next to the executable, the working directory, or the
-copy embedded at build time), and it behaves like the binary does: same
-syntax, same stdlib, same semantics, same fox hints.
+written in the language, and `stdlib.vix` is the standard library, also
+written in Vixen. **Scripts run on it by default** — the compiled binary boots
+it (from next to the executable, the working directory, or the copy embedded
+at build time), and it behaves like the binary does: same syntax, same stdlib,
+same semantics, same fox hints.
+
+The compiled binary is a microkernel: a VM plus `$`-primitives at the syscall
+boundary (`$read`, `$run`, `$time`, ...). `stdlib.vix` builds the public
+library on top of them, and scripts never see the `$`-names — the interpreter
+filters them out of every script's globals, and its lexer refuses `$`
+outright. They are the kernel's, not yours.
 
 ```sh
 vixen script.vix [args...]         # default: runs on vixen.vix

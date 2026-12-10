@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VIX_VERSION "0.3.0"
+#define VIX_VERSION "0.4.0"
 #define ARENA_BLOCK (1 << 16)
 #define MAX_DEPTH 5000
 
@@ -573,9 +573,13 @@ static void lex(VM *vm, const char *src, Token **out, int *outn) {
             emit_tok(&L, has_brace ? T_ISTRING : T_STRING, ln, 0, 0, st->chars);
             continue;
         }
-        if (isalpha((unsigned char)c) || c == '_') {
+        /* '$' starts kernel primitives ($len, $run, ...). They are host-level
+         * names: stdlib.vix uses them, while the interpreter written in Vixen
+         * (vixen.vix) lexes scripts itself and never accepts '$', so user
+         * code cannot even spell them. */
+        if (isalpha((unsigned char)c) || c == '_' || c == '$') {
             size_t start = L.pos;
-            while (isalnum((unsigned char)s[L.pos]) || s[L.pos] == '_') L.pos++;
+            while (isalnum((unsigned char)s[L.pos]) || s[L.pos] == '_' || s[L.pos] == '$') L.pos++;
             size_t len = L.pos - start;
             char *w = arena_alloc(vm->arena, len + 1);
             memcpy(w, s + start, len);
@@ -2296,11 +2300,6 @@ static Value b_float(VM *vm, Value *args, int argc) {
     return v_nil();
 }
 
-static Value b_bool(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "bool");
-    return v_bool(truthy(args[0]));
-}
-
 static Value b_chr(VM *vm, Value *args, int argc) {
     need_args(vm, argc, 1, 1, "chr");
     long long c = arg_int(vm, args, "chr", 0);
@@ -2350,28 +2349,6 @@ static Value b_ord(VM *vm, Value *args, int argc) {
     else
         vix_err(vm, vm->line, "ord() of invalid utf-8");
     return v_int(r);
-}
-
-static Value b_abs(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "abs");
-    Value v = args[0];
-    if (v.t == V_INT) return v_int(v.as.i < 0 ? -v.as.i : v.as.i);
-    return v_float(fabs(arg_num(vm, args, "abs", 0)));
-}
-
-static Value b_floor(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "floor");
-    return v_int((long long)floor(arg_num(vm, args, "floor", 0)));
-}
-
-static Value b_ceil(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "ceil");
-    return v_int((long long)ceil(arg_num(vm, args, "ceil", 0)));
-}
-
-static Value b_round(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "round");
-    return v_int((long long)round(arg_num(vm, args, "round", 0)));
 }
 
 static Value b_sqrt(VM *vm, Value *args, int argc) {
@@ -2491,101 +2468,6 @@ static Value b_insert(VM *vm, Value *args, int argc) {
     return args[0];
 }
 
-static Value b_reverse(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "reverse");
-    List *l = arg_list(vm, args, "reverse", 0);
-    for (long i = 0, j = l->count - 1; i < j; i++, j--) {
-        Value t = l->items[i];
-        l->items[i] = l->items[j];
-        l->items[j] = t;
-    }
-    return args[0];
-}
-
-static Value b_sort(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "sort");
-    List *l = arg_list(vm, args, "sort", 0);
-    if (l->count > 1) qsort(l->items, (size_t)l->count, sizeof(Value), sort_cmp);
-    return args[0];
-}
-
-static Value b_find(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "find");
-    if (args[0].t == V_STR) {
-        Str *s = as_str(args[0]);
-        Str *sub = arg_str(vm, args, "find", 1);
-        return v_int(find_sub(s->chars, s->len, sub->chars, sub->len));
-    }
-    if (args[0].t == V_LIST) {
-        List *l = as_list(args[0]);
-        for (long i = 0; i < l->count; i++)
-            if (value_eq(l->items[i], args[1], 0)) return v_int(i);
-        return v_int(-1);
-    }
-    vix_err(vm, vm->line, "find() expects a string or list, got %s", vtype_name(args[0].t));
-    return v_nil();
-}
-
-static Value b_contains(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "contains");
-    return binop(vm, T_IN, args[1], args[0], vm->line);
-}
-
-static Value b_split(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "split");
-    Str *s = arg_str(vm, args, "split", 0);
-    Str *sep = arg_str(vm, args, "split", 1);
-    List *l = list_new(vm);
-    if (sep->len == 0) {
-        for (long i = 0; i < s->len; i++) list_push(vm, l, vstrn(vm, s->chars + i, 1));
-        return v_obj(V_LIST, l);
-    }
-    long start = 0;
-    for (;;) {
-        long idx = find_sub(s->chars + start, s->len - start, sep->chars, sep->len);
-        if (idx < 0) {
-            list_push(vm, l, vstrn(vm, s->chars + start, s->len - start));
-            break;
-        }
-        list_push(vm, l, vstrn(vm, s->chars + start, idx));
-        start += idx + sep->len;
-    }
-    return v_obj(V_LIST, l);
-}
-
-static Value b_join(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "join");
-    List *l = arg_list(vm, args, "join", 0);
-    Str *sep = arg_str(vm, args, "join", 1);
-    SB sb = {0};
-    for (long i = 0; i < l->count; i++) {
-        if (i) sb_addn(&sb, sep->chars, (size_t)sep->len);
-        Value s = value_to_strvalue(vm, l->items[i], 0);
-        sb_addn(&sb, as_str(s)->chars, (size_t)as_str(s)->len);
-    }
-    Value out = vstrn(vm, sb.b ? sb.b : "", (long)sb.n);
-    sb_free(&sb);
-    return out;
-}
-
-static Value b_upper(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "upper");
-    Str *s = arg_str(vm, args, "upper", 0);
-    char *buf = arena_alloc(vm->arena, (size_t)s->len + 1);
-    for (long i = 0; i < s->len; i++) buf[i] = (char)toupper((unsigned char)s->chars[i]);
-    buf[s->len] = 0;
-    return vstrn(vm, buf, s->len);
-}
-
-static Value b_lower(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "lower");
-    Str *s = arg_str(vm, args, "lower", 0);
-    char *buf = arena_alloc(vm->arena, (size_t)s->len + 1);
-    for (long i = 0; i < s->len; i++) buf[i] = (char)tolower((unsigned char)s->chars[i]);
-    buf[s->len] = 0;
-    return vstrn(vm, buf, s->len);
-}
-
 static Value b_trim(VM *vm, Value *args, int argc) {
     need_args(vm, argc, 1, 2, "trim");
     Str *s = arg_str(vm, args, "trim", 0);
@@ -2620,43 +2502,6 @@ static Value b_trim(VM *vm, Value *args, int argc) {
     return vstrn(vm, s->chars + a, b - a);
 }
 
-static Value b_replace(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 3, 3, "replace");
-    Str *s = arg_str(vm, args, "replace", 0);
-    Str *from = arg_str(vm, args, "replace", 1);
-    Str *to = arg_str(vm, args, "replace", 2);
-    if (from->len == 0) vix_err(vm, vm->line, "replace() pattern cannot be empty");
-    SB sb = {0};
-    long start = 0;
-    for (;;) {
-        long idx = find_sub(s->chars + start, s->len - start, from->chars, from->len);
-        if (idx < 0) {
-            sb_addn(&sb, s->chars + start, (size_t)(s->len - start));
-            break;
-        }
-        sb_addn(&sb, s->chars + start, (size_t)idx);
-        sb_addn(&sb, to->chars, (size_t)to->len);
-        start += idx + from->len;
-    }
-    Value out = vstrn(vm, sb.b ? sb.b : "", (long)sb.n);
-    sb_free(&sb);
-    return out;
-}
-
-static Value b_starts(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "starts");
-    Str *s = arg_str(vm, args, "starts", 0);
-    Str *p = arg_str(vm, args, "starts", 1);
-    return v_bool(s->len >= p->len && memcmp(s->chars, p->chars, (size_t)p->len) == 0);
-}
-
-static Value b_ends(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "ends");
-    Str *s = arg_str(vm, args, "ends", 0);
-    Str *p = arg_str(vm, args, "ends", 1);
-    return v_bool(s->len >= p->len && memcmp(s->chars + s->len - p->len, p->chars, (size_t)p->len) == 0);
-}
-
 static Value b_slice(VM *vm, Value *args, int argc) {
     if (argc < 2 || argc > 3) vix_err(vm, vm->line, "slice() expects 2 or 3 arguments, got %d", argc);
     Value v = args[0];
@@ -2680,28 +2525,6 @@ static Value b_slice(VM *vm, Value *args, int argc) {
     List *out = list_new(vm);
     for (long long i = start; i < end; i++) list_push(vm, out, src->items[i]);
     return v_obj(V_LIST, out);
-}
-
-static Value b_keys(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "keys");
-    Map *m = arg_map(vm, args, "keys", 0);
-    List *l = list_new(vm);
-    for (long i = 0; i < m->count; i++) list_push(vm, l, m->entries[i].k);
-    return v_obj(V_LIST, l);
-}
-
-static Value b_values(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 1, 1, "values");
-    Map *m = arg_map(vm, args, "values", 0);
-    List *l = list_new(vm);
-    for (long i = 0; i < m->count; i++) list_push(vm, l, m->entries[i].v);
-    return v_obj(V_LIST, l);
-}
-
-static Value b_has(VM *vm, Value *args, int argc) {
-    need_args(vm, argc, 2, 2, "has");
-    Map *m = arg_map(vm, args, "has", 0);
-    return v_bool(map_find(m, args[1], 0) != NULL);
 }
 
 static Value b_del(VM *vm, Value *args, int argc) {
@@ -3154,27 +2977,40 @@ static Value b_globals(VM *vm, Value *args, int argc) {
     return v_obj(V_MAP, m);
 }
 
+/* $err(msg) — raise a proper Vixen error from the library written in Vixen.
+ * Never returns: it unwinds through the host error path, so the REPL survives
+ * and the hint system keeps working. */
+static Value b_err(VM *vm, Value *args, int argc) {
+    need_args(vm, argc, 1, 1, "err");
+    Str *s = arg_str(vm, args, "err", 0);
+    vix_err(vm, vm->line, "%s", s->chars);
+    return v_nil();
+}
+
+/* The $-kernel. Primitives live at the syscall boundary: value ops, the
+ * filesystem, processes, time. Multi-arity and variadic functions keep their
+ * plain names (Vixen has no optional parameters or varargs yet); the rest are
+ * registered under '$'-prefixed names that stdlib.vix wraps into the public
+ * API. User scripts never see either form: vixen.vix lexes scripts itself and
+ * rejects '$', and its run_script filters '$'-names out of the globals copy. */
 static const struct { const char *name; Builtin fn; } BUILTINS[] = {
     {"print", b_print}, {"write", b_write}, {"eprint", b_eprint}, {"ewrite", b_ewrite},
-    {"len", b_len}, {"type", b_type}, {"str", b_str}, {"repr", b_repr},
-    {"int", b_int}, {"float", b_float}, {"bool", b_bool}, {"chr", b_chr}, {"ord", b_ord}, {"byte", b_byte},
-    {"abs", b_abs}, {"floor", b_floor}, {"ceil", b_ceil}, {"round", b_round},
-    {"sqrt", b_sqrt}, {"pow", b_pow}, {"min", b_min}, {"max", b_max},
-    {"range", b_range},
-    {"push", b_push}, {"pop", b_pop}, {"insert", b_insert}, {"reverse", b_reverse},
-    {"sort", b_sort}, {"find", b_find}, {"contains", b_contains},
-    {"split", b_split}, {"join", b_join}, {"upper", b_upper}, {"lower", b_lower},
-    {"trim", b_trim}, {"replace", b_replace}, {"starts", b_starts}, {"ends", b_ends},
+    {"min", b_min}, {"max", b_max},
+    {"range", b_range}, {"push", b_push}, {"pop", b_pop}, {"trim", b_trim},
     {"slice", b_slice},
-    {"keys", b_keys}, {"values", b_values}, {"has", b_has}, {"del", b_del},
-    {"read", b_read}, {"write_file", b_write_file}, {"append_file", b_append_file},
-    {"exists", b_exists}, {"is_file", b_is_file}, {"is_dir", b_is_dir},
-    {"ls", b_ls}, {"mkdir", b_mkdir}, {"rm", b_rm}, {"move", b_move}, {"copy", b_copy},
-    {"run", b_run}, {"exec", b_exec}, {"cd", b_cd}, {"pwd", b_pwd},
-    {"env", b_env}, {"setenv", b_setenv}, {"sleep", b_sleep},
-    {"time", b_time}, {"date", b_date}, {"rand", b_rand}, {"input", b_input},
+    {"run", b_run}, {"exec", b_exec}, {"env", b_env}, {"input", b_input},
     {"assert", b_assert}, {"exit", b_exit},
-    {"apply", b_apply}, {"globals", b_globals},
+    {"$len", b_len}, {"$type", b_type}, {"$str", b_str}, {"$repr", b_repr},
+    {"$int", b_int}, {"$float", b_float}, {"$chr", b_chr}, {"$ord", b_ord}, {"$byte", b_byte},
+    {"$sqrt", b_sqrt}, {"$pow", b_pow},
+    {"$insert", b_insert}, {"$del", b_del},
+    {"$read", b_read}, {"$write_file", b_write_file}, {"$append_file", b_append_file},
+    {"$exists", b_exists}, {"$is_file", b_is_file}, {"$is_dir", b_is_dir},
+    {"$ls", b_ls}, {"$mkdir", b_mkdir}, {"$rm", b_rm}, {"$move", b_move}, {"$copy", b_copy},
+    {"$cd", b_cd}, {"$pwd", b_pwd}, {"$setenv", b_setenv}, {"$sleep", b_sleep},
+    {"$time", b_time}, {"$date", b_date}, {"$rand", b_rand},
+    {"$apply", b_apply}, {"$globals", b_globals},
+    {"$err", b_err},
     {NULL, NULL}
 };
 
@@ -3380,11 +3216,66 @@ static int boot_and_run(VM *vm, const char *rom_name, char **argv, int argc,
     return rc;
 }
 
+/* Locate the standard library: stdlib.vix, the library written in Vixen.
+ * Same search as the boot ROM: next to the executable, the working directory,
+ * then the copy embedded at build time. Returns a malloc'd buffer or NULL. */
+static char *find_stdlib(const char *argv0) {
+    char path[4096];
+    const char *slash = strrchr(argv0, '/');
+    if (slash) {
+        size_t dlen = (size_t)(slash - argv0);
+        if (dlen + sizeof("/stdlib.vix") < sizeof path) {
+            memcpy(path, argv0, dlen);
+            memcpy(path + dlen, "/stdlib.vix", sizeof("/stdlib.vix"));
+            if (access(path, R_OK) == 0) {
+                long len;
+                return read_file_or_die(path, &len);
+            }
+        }
+    }
+    if (access("stdlib.vix", R_OK) == 0) {
+        long len;
+        return read_file_or_die("stdlib.vix", &len);
+    }
+#ifdef VIXEN_VIX_EMBEDDED
+    {
+        size_t n = sizeof STDLIB_ROM;
+        char *buf = malloc(n);
+        if (buf) {
+            memcpy(buf, STDLIB_ROM, n);
+            return buf;
+        }
+    }
+#endif
+    return NULL;
+}
+
+/* The standard library runs as a prelude on the $-kernel before anything
+ * else, so native scripts, the interpreter boot and the REPL all inherit it.
+ * Returns 0 on success. */
+static int load_stdlib(VM *vm, const char *argv0) {
+    char *stdlib = find_stdlib(argv0);
+    if (!stdlib) {
+        fprintf(stderr,
+                "vixen: stdlib.vix not found — the standard library is part of the source tree\n");
+        fprintf(stderr, "~^._.^~  run from the Vixen checkout, or rebuild with `make`\n");
+        return 1;
+    }
+    int rc = run_source(vm, "<stdlib.vix>", stdlib);
+    free(stdlib);
+    if (rc != 0) {
+        fprintf(stderr, "vixen: the standard library failed to load\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     srand((unsigned)(time(NULL) ^ getpid()));
     VM *vm = vm_new();
     register_builtins(vm);
+    if (load_stdlib(vm, argv[0]) != 0) return 1;
 
     const char *eval_code = NULL;
     const char *file = NULL;

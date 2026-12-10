@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-sh tools/mkrom.sh vixen.vix vixen_vix.h
+sh tools/mkrom.sh vixen.vix stdlib.vix vixen_vix.h
 cc -O2 -Wall -Wextra -std=c11 -DVIXEN_VIX_EMBEDDED -o vixen vixen.c -lm
 echo "== unit tests =="
 ./vixen tests/all.vix

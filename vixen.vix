@@ -14,7 +14,7 @@
 # Snapshot the runtime's primitives before this file defines anything.
 let HOST_GLOBALS = globals()
 
-let VERSION = "0.3.0-vix"
+let VERSION = "0.4.0-vix"
 
 # ---------- state ----------
 
@@ -1798,6 +1798,9 @@ fn run_source(src, path, script_args) {
     let genv = env_new(nil)
     for k, v in HOST_GLOBALS {
         if k == "args" or k == "program" { continue }
+        # '$'-names are the kernel's primitives — the library wraps them, and
+        # scripts never get them, not even through globals().
+        if slice(k, 0, 1) == "$" { continue }
         if k in INTERNAL_NAMES { continue }
         genv.vars[k] = v
     }
