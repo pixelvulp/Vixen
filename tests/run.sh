@@ -52,4 +52,10 @@ out=$(./vixen -e 'print("self-hosted", 40 + 2)')
 out=$(./vixen vixen.vix -e 'print("two layers", 40 + 2)')
 [ "$out" = "two layers 42" ]
 
+echo "== forge (standalone binary from pure Vixen) =="
+./vixen forge.vix /tmp/vix-forged "forged by vixen"
+out=$(/tmp/vix-forged)
+[ "$out" = "forged by vixen" ]
+rm -f /tmp/vix-forged
+
 echo "== all checks passed =="

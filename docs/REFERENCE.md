@@ -290,6 +290,7 @@ date("%Y-%m-%d")      # formatted local time (strftime format)
 rand(10)              # random int in 0..9
 input("name? ")       # read a line from stdin (nil on EOF)
 type(x)  str(x)  repr(x)  int(x)  float(x)  bool(x)
+byte(n)               # one raw byte 0..255 (chr() is UTF-8 text; byte() is binary)
 assert(cond, "message")   # runtime error when cond is falsy
 abs(n) floor(n) ceil(n) round(n) sqrt(n) pow(a, b) min(...) max(...)
 range(a) range(a, b) range(a, b, step)
