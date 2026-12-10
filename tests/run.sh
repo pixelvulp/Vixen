@@ -59,7 +59,7 @@ out=$(/tmp/vix-forged)
 rm -f /tmp/vix-forged
 
 echo "== compiled (compile.vix -> native x86-64) =="
-for t in arith fib collatz logic strings lists loops io; do
+for t in arith fib collatz logic strings lists loops io regress; do
     ./vixen compile.vix tests/compiled/$t.vix /tmp/vix-comp-$t >/dev/null
     /tmp/vix-comp-$t > /tmp/vix-comp-out
     diff /tmp/vix-comp-out tests/compiled/$t.expected >/dev/null || {
@@ -76,6 +76,7 @@ diff /tmp/vix-comp-out tests/compiled/fib.expected >/dev/null || {
 rm -f /tmp/vix-comp-arith /tmp/vix-comp-fib /tmp/vix-comp-collatz \
       /tmp/vix-comp-logic /tmp/vix-comp-exit /tmp/vix-comp-nfib \
       /tmp/vix-comp-strings /tmp/vix-comp-lists /tmp/vix-comp-loops \
-      /tmp/vix-comp-io /tmp/vix-comp-out
+      /tmp/vix-comp-io /tmp/vix-comp-regress \
+      /tmp/vix-comp-out
 
 echo "== all checks passed =="

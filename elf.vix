@@ -37,17 +37,14 @@ fn u32(n) {
     return s
 }
 
+# Vixen's / promotes to float, which is exact only up to 2^53 — so a
+# 64-bit value is split into two exact 32-bit halves before byte work.
 fn u64(n) {
-    let s = ""
-    let i = 0
-    while i < 8 {
-        let b = n % 256
-        if b < 0 { b += 256 }
-        s += byte(b)
-        n = floor((n - b) / 256)
-        i += 1
-    }
-    return s
+    let lo = n % 4294967296
+    if lo < 0 { lo += 4294967296 }
+    let hi = floor((n - lo) / 4294967296)
+    if hi < 0 { hi += 4294967296 }
+    return u32(lo) + u32(hi)
 }
 
 # ---------- x86-64 instruction builders ----------

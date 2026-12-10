@@ -74,7 +74,8 @@ list, and `#` / `//` comments.
 Small differences from the interpreter, on purpose: `/` always truncates
 (the interpreter promotes to float), booleans print as `1` / `0`, lists
 compare with `==` by identity, and string interpolation `{...}` is not
-compiled yet. Maps and dot access are next on the compiler's roadmap.
+compiled yet. Float literals are refused with a hint instead of silently
+misbehaving. Maps and dot access are next on the compiler's roadmap.
 
 ## Values
 
