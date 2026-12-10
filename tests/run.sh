@@ -58,4 +58,22 @@ out=$(/tmp/vix-forged)
 [ "$out" = "forged by vixen" ]
 rm -f /tmp/vix-forged
 
+echo "== compiled (compile.vix -> native x86-64) =="
+for t in arith fib collatz logic; do
+    ./vixen compile.vix tests/compiled/$t.vix /tmp/vix-comp-$t >/dev/null
+    /tmp/vix-comp-$t > /tmp/vix-comp-out
+    diff /tmp/vix-comp-out tests/compiled/$t.expected >/dev/null || {
+        echo "compiled test failed: $t"; exit 1; }
+done
+./vixen compile.vix tests/compiled/exit.vix /tmp/vix-comp-exit >/dev/null
+code=0
+/tmp/vix-comp-exit > /dev/null || code=$?
+[ "$code" -eq 3 ] || { echo "compiled exit code check failed"; exit 1; }
+./vixen --native compile.vix tests/compiled/fib.vix /tmp/vix-comp-nfib >/dev/null
+/tmp/vix-comp-nfib > /tmp/vix-comp-out
+diff /tmp/vix-comp-out tests/compiled/fib.expected >/dev/null || {
+    echo "native-engine compile failed"; exit 1; }
+rm -f /tmp/vix-comp-arith /tmp/vix-comp-fib /tmp/vix-comp-collatz \
+      /tmp/vix-comp-logic /tmp/vix-comp-exit /tmp/vix-comp-nfib /tmp/vix-comp-out
+
 echo "== all checks passed =="

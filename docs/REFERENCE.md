@@ -48,6 +48,25 @@ vixen --lex script.vix             # dev: dump tokens
 vixen --ast script.vix             # dev: dump the parse tree
 ```
 
+## Compiling Vixen
+
+`compile.vix` — the compiler, written in pure Vixen — turns the arithmetic
+core of the language into a standalone Linux x86-64 executable, bytes and
+all, through the same emitter `forge.vix` uses:
+
+```sh
+vixen compile.vix program.vix program
+./program
+```
+
+Compiled programs start at `fn main()` and support: integers (64-bit
+signed), full arithmetic (`+ - * / %`, truncating division), comparisons
+(`== != < <= > >=`), `and` / `or` / `not` (short-circuit), `if` / `else
+if` / `else`, `while`, functions with up to six parameters and full
+recursion, `print(...)` of integers, `exit(n)`, and `#` / `//` comments.
+Strings, lists, maps and the rest of the language are on the compiler's
+roadmap.
+
 ## Values
 
 | Type    | Examples                | Notes                                   |

@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VIX_VERSION "0.4.0"
+#define VIX_VERSION "0.5.0"
 #define ARENA_BLOCK (1 << 16)
 #define MAX_DEPTH 5000
 
@@ -1496,9 +1496,10 @@ static Value binop(VM *vm, int op, Value a, Value b, int line) {
                 return v_float(as_double(a) - as_double(b));
             case T_STAR:
                 if (a.t == V_INT && b.t == V_INT) {
-                    if (a.as.i != 0 && (b.as.i > LLONG_MAX / a.as.i || b.as.i < LLONG_MIN / a.as.i))
+                    long long r;
+                    if (__builtin_mul_overflow(a.as.i, b.as.i, &r))
                         vix_err(vm, line, "integer overflow");
-                    return v_int(a.as.i * b.as.i);
+                    return v_int(r);
                 }
                 return v_float(as_double(a) * as_double(b));
             case T_SLASH: {

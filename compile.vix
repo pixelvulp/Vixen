@@ -1,0 +1,911 @@
+# compile.vix — a compiler for Vixen, written in Vixen.
+#
+#     vixen compile.vix program.vix program
+#     ./program
+#
+# It reads Vixen source, and emits a standalone Linux x86-64 executable —
+# ELF headers, machine code and all — through elf.vix, the same emitter
+# forge.vix uses. No assembler, no linker, no other language anywhere in
+# the pipeline: Vixen compiles Vixen into bare machine code.
+#
+# This is the foundation of the roadmap's last step, self-compilation.
+# Version 1 compiles the arithmetic core of the language:
+#
+#   - integer literals and variables (let, assignment)
+#   - arithmetic: + - * / % with precedence and parens
+#   - comparisons: == != < <= > >=   and   and / or / not (short-circuit)
+#   - control flow: if / else if / else, while
+#   - functions with parameters, return, and full recursion
+#   - print(...) of integers, exit(n), and # // comments
+#
+# Compiled integers are 64-bit signed, like Vixen's. Programs start at
+# fn main(). Everything else in the language (strings, lists, maps, pipes,
+# closures) is on the compiler's roadmap, and joins it one milestone at a
+# time.
+
+import "elf.vix" as elf
+
+# ---------- errors ----------
+
+fn c_die(msg) {
+    eprint("compile: " + msg)
+    exit(1)
+}
+
+# ---------- lexer ----------
+#
+# Tokens: {t: kind, v: value, line: n} — kinds: num, ident, kw, op, nl, eof.
+
+let C_KEYWORDS = ["let", "fn", "if", "else", "while", "return",
+                  "print", "exit", "and", "or", "not"]
+
+fn c_is_digit(ch) { return ch >= "0" and ch <= "9" }
+fn c_is_ident_start(ch) {
+    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+}
+fn c_is_ident_char(ch) {
+    return c_is_ident_start(ch) or c_is_digit(ch)
+}
+
+fn c_lex(src) {
+    let toks = []
+    let i = 0
+    let n = len(src)
+    let line = 1
+    while i < n {
+        let ch = src[i]
+        if ch == "\n" {
+            push(toks, {t: "nl", v: "", line: line})
+            line += 1
+            i += 1
+            continue
+        }
+        if ch == " " or ch == "\t" or ch == "\r" {
+            i += 1
+            continue
+        }
+        if ch == "#" {
+            while i < n and src[i] != "\n" { i += 1 }
+            continue
+        }
+        if ch == "/" and i + 1 < n and src[i + 1] == "/" {
+            while i < n and src[i] != "\n" { i += 1 }
+            continue
+        }
+        if c_is_digit(ch) {
+            let start = i
+            while i < n and c_is_digit(src[i]) { i += 1 }
+            push(toks, {t: "num", v: int(slice(src, start, i)), line: line})
+            continue
+        }
+        if c_is_ident_start(ch) {
+            let start = i
+            while i < n and c_is_ident_char(src[i]) { i += 1 }
+            let word = slice(src, start, i)
+            let kind = "ident"
+            if word in C_KEYWORDS { kind = "kw" }
+            push(toks, {t: kind, v: word, line: line})
+            continue
+        }
+        let two = ""
+        if i + 1 < n { two = slice(src, i, i + 2) }
+        if two == "==" or two == "!=" or two == "<=" or two == ">=" {
+            push(toks, {t: "op", v: two, line: line})
+            i += 2
+            continue
+        }
+        if ch == "+" or ch == "-" or ch == "*" or ch == "/" or ch == "%" or
+           ch == "(" or ch == ")" or ch == "{" or ch == "}" or ch == "," or
+           ch == "=" or ch == "<" or ch == ">" or ch == ";" {
+            push(toks, {t: "op", v: ch, line: line})
+            i += 1
+            continue
+        }
+        c_die("line " + str(line) + ": unexpected character '" + ch + "'")
+    }
+    push(toks, {t: "eof", v: "", line: line})
+    return toks
+}
+
+# ---------- parser ----------
+#
+# AST nodes are lists whose first element is the kind:
+#   ["num", line, v]                      ["var", line, name]
+#   ["binop", line, op, lhs, rhs]         ["unop", line, op, operand]
+#   ["call", line, name, args]            ["let", line, name, expr]
+#   ["assign", line, name, expr]          ["if", line, branches, else_body]
+#   ["while", line, cond, body]           ["return", line, expr_or_nil]
+#   ["print", line, args]                 ["exit", line, expr]
+#   ["fn", line, name, params, body]
+
+fn c_new_parser(toks) {
+    return {toks: toks, pos: 0, err: nil, errline: 0}
+}
+
+fn c_peek(p) { return p.toks[p.pos] }
+fn c_next(p) {
+    let t = p.toks[p.pos]
+    if t.t != "eof" { p.pos += 1 }
+    return t
+}
+fn c_fail(p, msg) {
+    if p.err == nil {
+        p.err = msg
+        p.errline = c_peek(p).line
+    }
+}
+fn c_at(p, kind, val) {
+    let t = c_peek(p)
+    if val == nil { return t.t == kind }
+    return t.t == kind and t.v == val
+}
+fn c_eat(p, kind, val) {
+    if c_at(p, kind, val) {
+        c_next(p)
+        return true
+    }
+    return false
+}
+fn c_expect(p, kind, val, what) {
+    if c_eat(p, kind, val) { return true }
+    c_fail(p, "expected " + what + ", got '" + c_peek(p).v + "'")
+    return false
+}
+fn c_skip_nl(p) {
+    while c_peek(p).t == "nl" or c_at(p, "op", ";") { c_next(p) }
+}
+
+fn c_parse_program(p) {
+    let fns = []
+    let stmts = []
+    c_skip_nl(p)
+    while c_peek(p).t != "eof" {
+        if c_at(p, "kw", "fn") {
+            push(fns, c_parse_fn(p))
+        } else {
+            push(stmts, c_parse_stmt(p))
+        }
+        if p.err != nil { break }
+        c_skip_nl(p)
+    }
+    return ["prog", fns, stmts]
+}
+
+fn c_parse_fn(p) {
+    let line = c_peek(p).line
+    c_next(p)
+    let name = c_peek(p)
+    if not c_expect(p, "ident", nil, "a function name") { return ["nop"] }
+    if not c_expect(p, "op", "(", "'(' after the function name") { return ["nop"] }
+    let params = []
+    if not c_at(p, "op", ")") {
+        while true {
+            let t = c_peek(p)
+            if not c_expect(p, "ident", nil, "a parameter name") { return ["nop"] }
+            push(params, t.v)
+            if not c_eat(p, "op", ",") { break }
+        }
+    }
+    c_expect(p, "op", ")", "a closing parenthesis after the parameters")
+    c_skip_nl(p)
+    let body = c_parse_block(p)
+    return ["fn", line, name.v, params, body]
+}
+
+fn c_parse_block(p) {
+    if not c_expect(p, "op", "{", "'{'") { return [] }
+    let stmts = []
+    c_skip_nl(p)
+    while not c_at(p, "op", "}") and c_peek(p).t != "eof" {
+        push(stmts, c_parse_stmt(p))
+        if p.err != nil { break }
+        c_skip_nl(p)
+    }
+    c_expect(p, "op", "}", "'}'")
+    return stmts
+}
+
+fn c_parse_stmt(p) {
+    let t = c_peek(p)
+    let line = t.line
+    if t.t == "kw" {
+        if t.v == "let" {
+            c_next(p)
+            let name = c_peek(p)
+            if not c_expect(p, "ident", nil, "a name after 'let'") { return ["nop"] }
+            c_expect(p, "op", "=", "'=' — variables start with a value")
+            c_skip_nl(p)
+            let e = c_parse_expr(p)
+            return ["let", line, name.v, e]
+        }
+        if t.v == "if" { return c_parse_if(p) }
+        if t.v == "while" {
+            c_next(p)
+            let cond = c_parse_expr(p)
+            c_skip_nl(p)
+            let body = c_parse_block(p)
+            return ["while", line, cond, body]
+        }
+        if t.v == "return" {
+            c_next(p)
+            let e = nil
+            if not (c_peek(p).t == "nl" or c_at(p, "op", ";") or c_at(p, "op", "}")) {
+                e = c_parse_expr(p)
+            }
+            return ["return", line, e]
+        }
+        if t.v == "print" {
+            c_next(p)
+            let args = c_parse_args(p)
+            return ["print", line, args]
+        }
+        if t.v == "exit" {
+            c_next(p)
+            let e = c_parse_expr(p)
+            return ["exit", line, e]
+        }
+        c_fail(p, "unexpected '" + t.v + "'")
+        return ["nop"]
+    }
+    if t.t == "ident" {
+        if p.toks[p.pos + 1].t == "op" and p.toks[p.pos + 1].v == "=" {
+            c_next(p)
+            c_next(p)
+            c_skip_nl(p)
+            let e = c_parse_expr(p)
+            return ["assign", line, t.v, e]
+        }
+        let e = c_parse_expr(p)
+        return ["exprstmt", line, e]
+    }
+    c_fail(p, "unexpected '" + t.v + "' — a statement starts with let, if, while, return, print, exit or a call")
+    return ["nop"]
+}
+
+fn c_parse_if(p) {
+    let line = c_peek(p).line
+    c_next(p)
+    let cond = c_parse_expr(p)
+    c_skip_nl(p)
+    let body = c_parse_block(p)
+    let branches = [[cond, body]]
+    let else_body = nil
+    c_skip_nl(p)
+    if c_eat(p, "kw", "else") {
+        if c_at(p, "kw", "if") {
+            else_body = [c_parse_if(p)]
+        } else {
+            c_skip_nl(p)
+            else_body = c_parse_block(p)
+        }
+    }
+    return ["if", line, branches, else_body]
+}
+
+fn c_parse_args(p) {
+    c_expect(p, "op", "(", "'('")
+    let args = []
+    if not c_at(p, "op", ")") {
+        while true {
+            push(args, c_parse_expr(p))
+            if not c_eat(p, "op", ",") { break }
+        }
+    }
+    c_expect(p, "op", ")", "a closing parenthesis after the arguments")
+    return args
+}
+
+# precedence: or < and < comparison < additive < multiplicative < unary
+
+fn c_parse_expr(p) { return c_parse_or(p) }
+
+fn c_parse_or(p) {
+    let e = c_parse_and(p)
+    while c_at(p, "kw", "or") {
+        let line = c_next(p).line
+        c_skip_nl(p)
+        e = ["binop", line, "or", e, c_parse_and(p)]
+    }
+    return e
+}
+
+fn c_parse_and(p) {
+    let e = c_parse_cmp(p)
+    while c_at(p, "kw", "and") {
+        let line = c_next(p).line
+        c_skip_nl(p)
+        e = ["binop", line, "and", e, c_parse_cmp(p)]
+    }
+    return e
+}
+
+fn c_parse_cmp(p) {
+    let e = c_parse_add(p)
+    while c_peek(p).t == "op" and
+          (c_peek(p).v == "==" or c_peek(p).v == "!=" or c_peek(p).v == "<" or
+           c_peek(p).v == "<=" or c_peek(p).v == ">" or c_peek(p).v == ">=") {
+        let op = c_next(p)
+        c_skip_nl(p)
+        e = ["binop", op.line, op.v, e, c_parse_add(p)]
+    }
+    return e
+}
+
+fn c_parse_add(p) {
+    let e = c_parse_mul(p)
+    while c_peek(p).t == "op" and (c_peek(p).v == "+" or c_peek(p).v == "-") {
+        let op = c_next(p)
+        c_skip_nl(p)
+        e = ["binop", op.line, op.v, e, c_parse_mul(p)]
+    }
+    return e
+}
+
+fn c_parse_mul(p) {
+    let e = c_parse_unary(p)
+    while c_peek(p).t == "op" and
+          (c_peek(p).v == "*" or c_peek(p).v == "/" or c_peek(p).v == "%") {
+        let op = c_next(p)
+        c_skip_nl(p)
+        e = ["binop", op.line, op.v, e, c_parse_unary(p)]
+    }
+    return e
+}
+
+fn c_parse_unary(p) {
+    if c_at(p, "op", "-") {
+        let line = c_next(p).line
+        return ["unop", line, "-", c_parse_unary(p)]
+    }
+    if c_at(p, "kw", "not") {
+        let line = c_next(p).line
+        return ["unop", line, "not", c_parse_unary(p)]
+    }
+    return c_parse_primary(p)
+}
+
+fn c_parse_primary(p) {
+    let t = c_peek(p)
+    if t.t == "num" {
+        c_next(p)
+        return ["num", t.line, t.v]
+    }
+    if t.t == "ident" {
+        c_next(p)
+        if c_at(p, "op", "(") {
+            let args = c_parse_args(p)
+            return ["call", t.line, t.v, args]
+        }
+        return ["var", t.line, t.v]
+    }
+    if c_eat(p, "op", "(") {
+        c_skip_nl(p)
+        let e = c_parse_expr(p)
+        c_skip_nl(p)
+        c_expect(p, "op", ")", "a closing parenthesis")
+        return e
+    }
+    c_fail(p, "expected a value, got '" + t.v + "'")
+    return ["num", t.line, 0]
+}
+
+# ---------- x86-64 emitter ----------
+#
+# Code accumulates in CODE; jumps and calls are emitted with placeholders and
+# backpatched once every label's offset is known. Everything is position
+# relative inside the single code segment, so no absolute addresses are needed.
+
+let CODE = ""
+let LABELS = {}
+let FIXUPS = []
+let LCTR = 0
+
+fn c_reset() {
+    CODE = ""
+    LABELS = {}
+    FIXUPS = []
+    LCTR = 0
+}
+
+fn c_emit(s) { CODE += s }
+fn c_label(name) { LABELS[name] = len(CODE) }
+fn c_fix(name) {
+    push(FIXUPS, [len(CODE), name])
+    c_emit(elf.u32(0))
+}
+fn c_patch() {
+    for f in FIXUPS {
+        let rel = LABELS[f[1]] - (f[0] + 4)
+        CODE = slice(CODE, 0, f[0]) + elf.u32(rel) + slice(CODE, f[0] + 4, len(CODE))
+    }
+}
+fn c_new_label(prefix) {
+    LCTR += 1
+    return prefix + str(LCTR)
+}
+
+# REX prefix: 0100 WRXB — w = 64-bit, r extends the reg field, b extends rm.
+# Vixen truthiness: 0 is true, so the flags are compared explicitly.
+fn c_rex(w, r, b) {
+    let v = 64
+    if w == 1 { v += 8 }
+    if r == 1 { v += 4 }
+    if b == 1 { v += 1 }
+    return byte(v)
+}
+
+fn c_hi(r) {
+    if r >= 8 { return 1 }
+    return 0
+}
+
+fn c_mov_imm(r, imm) {
+    # the register sits in the opcode byte (B8+r), so it extends with B
+    return c_rex(1, 0, c_hi(r)) + byte(184 + r % 8) + elf.u64(imm)
+}
+
+# mov dst, src — and the same modrm shape for add/sub/cmp/and/or/test.
+fn c_rr(opcode, dst, src) {
+    return c_rex(1, c_hi(src), c_hi(dst)) + byte(opcode) +
+           byte(192 + (src % 8) * 8 + (dst % 8))
+}
+
+fn c_imul(dst, src) {
+    return c_rex(1, c_hi(dst), c_hi(src)) + byte(15) + byte(175) +
+           byte(192 + (dst % 8) * 8 + (src % 8))
+}
+
+# mov dst, [rbp + off]
+fn c_load(dst, off) {
+    return c_rex(1, c_hi(dst), 0) + byte(139) +
+           byte(128 + (dst % 8) * 8 + 5) + elf.u32(off)
+}
+
+# mov [rbp + off], src
+fn c_store(src, off) {
+    return c_rex(1, c_hi(src), 0) + byte(137) +
+           byte(128 + (src % 8) * 8 + 5) + elf.u32(off)
+}
+
+fn c_push(r) {
+    if r >= 8 { return byte(65) + byte(80 + r - 8) }
+    return byte(80 + r)
+}
+
+fn c_pop(r) {
+    if r >= 8 { return byte(65) + byte(88 + r - 8) }
+    return byte(88 + r)
+}
+
+# group-op with an immediate: opcode 131 /ext with imm8, or 81 /ext with
+# imm32 when the value does not fit in a byte (like sub rsp, big-frame)
+fn c_rm_imm(ext, r, imm) {
+    if imm >= -128 and imm <= 127 {
+        return c_rex(1, 0, c_hi(r)) + byte(131) + byte(192 + ext * 8 + (r % 8)) + byte(imm)
+    }
+    return c_rex(1, 0, c_hi(r)) + byte(129) + byte(192 + ext * 8 + (r % 8)) + elf.u32(imm)
+}
+
+fn c_idiv(r) {
+    return c_rex(1, 0, c_hi(r)) + byte(247) + byte(248 + (r % 8))
+}
+
+fn c_div(r) {
+    return c_rex(1, 0, c_hi(r)) + byte(247) + byte(240 + (r % 8))
+}
+
+fn c_cqo() { return byte(72) + byte(153) }
+fn c_neg(r) {
+    return c_rex(1, 0, c_hi(r)) + byte(247) + byte(216 + (r % 8))
+}
+fn c_setcc(cc) { return byte(15) + byte(cc) + byte(192) }
+fn c_movzx_rax_al() { return byte(72) + byte(15) + byte(182) + byte(192) }
+fn c_ret() { return byte(195) }
+
+fn c_jmp(name) {
+    c_emit(byte(233))
+    c_fix(name)
+}
+fn c_jcc(cc, name) {
+    c_emit(byte(15) + byte(cc))
+    c_fix(name)
+}
+fn c_call(name) {
+    c_emit(byte(232))
+    c_fix(name)
+}
+
+# registers: rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6 rdi=7 r8=8 r9=9
+let R_RAX = 0
+let R_RCX = 1
+let R_RDX = 2
+let R_RBX = 3
+let R_RBP = 5
+let R_RDI = 7
+let R_R8 = 8
+let R_R9 = 9
+
+# argument registers, System V order
+let C_ARG_REGS = [7, 6, 2, 1, 8, 9]
+
+# signed condition codes: [jcc, setcc]
+let C_CC = {
+    "==": [132, 148],
+    "!=": [133, 149],
+    "<": [140, 156],
+    "<=": [142, 158],
+    ">": [143, 159],
+    ">=": [141, 157]
+}
+
+# ---------- code generation ----------
+
+let FNS = {}
+let SLOTS = {}
+
+fn c_slot(name) {
+    if name in SLOTS { return SLOTS[name] }
+    return nil
+}
+
+fn c_add_slot(name) {
+    let n = len(SLOTS)
+    SLOTS[name] = -8 * (n + 1)
+}
+
+# count the locals a function body needs
+fn c_collect_slots(stmts) {
+    for s in stmts {
+        let kind = s[0]
+        if kind == "let" or kind == "assign" {
+            if not (s[2] in SLOTS) { c_add_slot(s[2]) }
+        }
+        if kind == "if" {
+            for b in s[2] { c_collect_slots(b[1]) }
+            if s[3] != nil { c_collect_slots(s[3]) }
+        }
+        if kind == "while" { c_collect_slots(s[3]) }
+    }
+}
+
+fn c_gen_expr(e) {
+    let kind = e[0]
+    if kind == "num" {
+        c_emit(c_mov_imm(R_RAX, e[2]))
+        return
+    }
+    if kind == "var" {
+        let off = c_slot(e[2])
+        if off == nil {
+            c_die("line " + str(e[1]) + ": unknown variable '" + e[2] +
+                  "' — declare it with: let " + e[2] + " = ...")
+        }
+        c_emit(c_load(R_RAX, off))
+        return
+    }
+    if kind == "unop" {
+        c_gen_expr(e[3])
+        if e[2] == "-" {
+            c_emit(c_neg(R_RAX))
+        } else {
+            c_emit(c_rr(133, R_RAX, R_RAX))
+            c_emit(c_setcc(148))
+            c_emit(c_movzx_rax_al())
+        }
+        return
+    }
+    if kind == "binop" {
+        let op = e[2]
+        if op == "and" {
+            let lfalse = c_new_label("and_false_")
+            let lend = c_new_label("and_end_")
+            c_gen_expr(e[3])
+            c_emit(c_rr(133, R_RAX, R_RAX))
+            c_jcc(132, lfalse)
+            c_gen_expr(e[4])
+            c_emit(c_rr(133, R_RAX, R_RAX))
+            c_jcc(132, lfalse)
+            c_emit(c_mov_imm(R_RAX, 1))
+            c_jmp(lend)
+            c_label(lfalse)
+            c_emit(c_mov_imm(R_RAX, 0))
+            c_label(lend)
+            return
+        }
+        if op == "or" {
+            let ltrue = c_new_label("or_true_")
+            let lend = c_new_label("or_end_")
+            c_gen_expr(e[3])
+            c_emit(c_rr(133, R_RAX, R_RAX))
+            c_jcc(133, ltrue)
+            c_gen_expr(e[4])
+            c_emit(c_rr(133, R_RAX, R_RAX))
+            c_jcc(133, ltrue)
+            c_emit(c_mov_imm(R_RAX, 0))
+            c_jmp(lend)
+            c_label(ltrue)
+            c_emit(c_mov_imm(R_RAX, 1))
+            c_label(lend)
+            return
+        }
+        c_gen_expr(e[3])
+        c_emit(c_push(R_RAX))
+        c_gen_expr(e[4])
+        c_emit(c_rr(137, R_RCX, R_RAX))
+        c_emit(c_pop(R_RAX))
+        if op == "+" { c_emit(c_rr(1, R_RAX, R_RCX)) }
+        else if op == "-" { c_emit(c_rr(41, R_RAX, R_RCX)) }
+        else if op == "*" { c_emit(c_imul(R_RAX, R_RCX)) }
+        else if op == "/" or op == "%" {
+            c_emit(c_cqo())
+            c_emit(c_idiv(R_RCX))
+            if op == "%" { c_emit(c_rr(137, R_RAX, R_RDX)) }
+        } else {
+            let cc = C_CC[op]
+            c_emit(c_rr(57, R_RAX, R_RCX))
+            c_emit(c_setcc(cc[1]))
+            c_emit(c_movzx_rax_al())
+        }
+        return
+    }
+    if kind == "call" { c_gen_call(e); return }
+    c_die("line " + str(e[1]) + ": cannot compile a " + kind)
+}
+
+fn c_gen_call(e) {
+    let name = e[2]
+    let args = e[3]
+    if name == "print" {
+        for a, i in args {
+            if i > 0 {
+                c_emit(c_mov_imm(R_RDI, 32))
+                c_call("rt_putc")
+            }
+            c_gen_expr(a)
+            c_emit(c_rr(137, R_RDI, R_RAX))
+            c_call("rt_puti")
+        }
+        c_emit(c_mov_imm(R_RDI, 10))
+        c_call("rt_putc")
+        return
+    }
+    if name == "exit" {
+        c_gen_expr(args[0])
+        c_emit(c_rr(137, R_RDI, R_RAX))
+        c_emit(c_mov_imm(R_RAX, 60))
+        c_emit(elf.syscall())
+        return
+    }
+    if not (name in FNS) {
+        c_die("line " + str(e[1]) + ": call to unknown function '" + name + "'")
+    }
+    if len(args) != len(FNS[name][3]) {
+        c_die("line " + str(e[1]) + ": " + name + "() takes " +
+              str(len(FNS[name][3])) + " argument(s), got " + str(len(args)))
+    }
+    if len(args) > 6 {
+        c_die("line " + str(e[1]) + ": more than 6 arguments is not compiled yet")
+    }
+    for a, i in args {
+        c_gen_expr(a)
+        c_emit(c_push(R_RAX))
+    }
+    let i = len(args) - 1
+    while i >= 0 {
+        c_emit(c_pop(C_ARG_REGS[i]))
+        i -= 1
+    }
+    c_call("fn_" + name)
+}
+
+fn c_gen_stmt(s) {
+    let kind = s[0]
+    if kind == "let" or kind == "assign" {
+        if kind == "assign" and c_slot(s[2]) == nil {
+            c_die("line " + str(s[1]) + ": assignment to unknown variable '" + s[2] +
+                  "' — declare it with: let " + s[2] + " = ...")
+        }
+        c_gen_expr(s[3])
+        c_emit(c_store(R_RAX, c_slot(s[2])))
+        return
+    }
+    if kind == "exprstmt" {
+        c_gen_expr(s[2])
+        return
+    }
+    if kind == "return" {
+        if s[2] != nil { c_gen_expr(s[2]) }
+        else { c_emit(c_mov_imm(R_RAX, 0)) }
+        c_jmp("fn_" + FNS_NAME + "_end")
+        return
+    }
+    if kind == "if" {
+        let lend = c_new_label("if_end_")
+        let branches = s[2]
+        for b, i in branches {
+            let lnext = c_new_label("if_else_")
+            c_gen_expr(b[0])
+            c_emit(c_rr(133, R_RAX, R_RAX))
+            c_jcc(132, lnext)
+            for st in b[1] { c_gen_stmt(st) }
+            c_jmp(lend)
+            c_label(lnext)
+        }
+        if s[3] != nil {
+            for st in s[3] { c_gen_stmt(st) }
+        }
+        c_label(lend)
+        return
+    }
+    if kind == "while" {
+        let lstart = c_new_label("while_start_")
+        let lend = c_new_label("while_end_")
+        c_label(lstart)
+        c_gen_expr(s[2])
+        c_emit(c_rr(133, R_RAX, R_RAX))
+        c_jcc(132, lend)
+        for st in s[3] { c_gen_stmt(st) }
+        c_jmp(lstart)
+        c_label(lend)
+        return
+    }
+    if kind == "print" {
+        c_gen_call(["call", s[1], "print", s[2]])
+        return
+    }
+    if kind == "exit" {
+        c_gen_call(["call", s[1], "exit", [s[2]]])
+        return
+    }
+    if kind == "nop" { return }
+    c_die("cannot compile statement: " + kind)
+}
+
+# ---------- functions ----------
+
+let FNS_NAME = ""
+
+fn c_gen_fn(node) {
+    let name = node[2]
+    let params = node[3]
+    let body = node[4]
+    FNS_NAME = name
+    SLOTS = {}
+    for prm in params { c_add_slot(prm) }
+    c_collect_slots(body)
+    c_label("fn_" + name)
+    c_emit(byte(85))                       # push rbp
+    c_emit(c_rr(137, R_RBP, 4))            # mov rbp, rsp
+    let area = floor((len(SLOTS) * 8 + 15) / 16) * 16
+    if area > 0 { c_emit(c_rm_imm(5, 4, area)) }
+    for prm, i in params {
+        c_emit(c_store(C_ARG_REGS[i], c_slot(prm)))
+    }
+    for st in body { c_gen_stmt(st) }
+    c_emit(c_mov_imm(R_RAX, 0))            # falling off the end returns 0
+    c_label("fn_" + name + "_end")
+    c_emit(c_rr(137, 4, R_RBP))            # mov rsp, rbp
+    c_emit(byte(93))                       # pop rbp
+    c_emit(c_ret())
+}
+
+# ---------- runtime ----------
+#
+# Two small routines emitted as machine code into every compiled program.
+# rt_puti prints the signed 64-bit integer in rdi: it converts on the stack
+# (the code page is readable+executable, not writable) and calls write(2).
+# rt_putc prints the single byte in rdi. Neither clobbers caller values the
+# generated code relies on, because the codegen keeps nothing in registers
+# across a call.
+
+fn c_gen_runtime() {
+    # rt_puti: rdi = value
+    c_label("rt_puti")
+    c_emit(byte(85))                       # push rbp
+    c_emit(c_rr(137, R_RBP, 4))            # mov rbp, rsp
+    c_emit(c_rm_imm(5, 4, 64))            # sub rsp, 64
+    c_emit(c_rr(137, R_RBX, R_RDI))        # mov rbx, rdi
+    c_emit(c_mov_imm(R_R8, 0))             # neg flag = 0
+    c_emit(c_rr(133, R_RBX, R_RBX))        # test rbx, rbx
+    let lpos = c_new_label("puti_pos_")
+    c_jcc(137, lpos)                       # jns
+    c_emit(c_mov_imm(R_R8, 1))
+    c_emit(c_neg(R_RBX))
+    c_label(lpos)
+    c_emit(c_rr(137, R_R9, R_RBP))         # mov r9, rbp
+    c_emit(c_rm_imm(5, R_R9, 8))          # sub r9, 8  (store digits downward)
+    c_emit(c_rr(137, R_RAX, R_RBX))        # mov rax, rbx
+    let lloop = c_new_label("puti_loop_")
+    c_label(lloop)
+    c_emit(elf.xor_r32(2, 2))              # xor edx, edx
+    c_emit(elf.mov_r32_imm(1, 10))         # mov ecx, 10
+    c_emit(c_div(R_RCX))                   # div rcx — rax=quot, rdx=digit
+    c_emit(c_rm_imm(0, R_RDX, 48))        # add rdx, 48 ('0')
+    c_emit(c_rex(1, 0, 1) + byte(136) + byte(17))  # mov [r9], dl
+    c_emit(c_rex(1, 0, 1) + byte(255) + byte(201))       # dec r9
+    c_emit(c_rr(133, R_RAX, R_RAX))        # test rax, rax
+    c_jcc(133, lloop)                      # jnz
+    let lwrite = c_new_label("puti_write_")
+    c_emit(c_rr(133, R_R8, R_R8))          # test r8, r8
+    c_jcc(132, lwrite)                     # jz
+    c_emit(c_rex(1, 0, 1) + byte(198) + byte(1) + byte(45))  # mov byte [r9], '-'
+    c_emit(c_rex(1, 0, 1) + byte(255) + byte(201))       # dec r9
+    c_label(lwrite)
+    c_emit(c_rr(137, R_RDX, R_RBP))        # mov rdx, rbp
+    c_emit(c_rm_imm(5, R_RDX, 8))         # sub rdx, 8
+    c_emit(c_rr(41, R_RDX, R_R9))          # sub rdx, r9  (length)
+    c_emit(c_rr(137, 6, R_R9))             # mov rsi, r9
+    c_emit(byte(72) + byte(255) + byte(198))  # inc rsi — r9 sits below the digits
+    c_emit(elf.mov_r32_imm(7, 1))          # mov edi, 1
+    c_emit(elf.mov_r32_imm(0, 1))          # mov eax, 1 (sys_write)
+    c_emit(elf.syscall())
+    c_emit(c_rm_imm(0, 4, 64))            # add rsp, 64
+    c_emit(byte(93))                       # pop rbp
+    c_emit(c_ret())
+
+    # rt_putc: rdi = byte
+    c_label("rt_putc")
+    c_emit(c_rm_imm(5, 4, 16))            # sub rsp, 16
+    c_emit(byte(64) + byte(136) + byte(60) + byte(36))  # mov [rsp], dil
+    c_emit(elf.mov_r32_imm(2, 1))          # mov edx, 1
+    c_emit(c_rr(137, 6, 4))                # mov rsi, rsp
+    c_emit(elf.mov_r32_imm(7, 1))          # mov edi, 1
+    c_emit(elf.mov_r32_imm(0, 1))          # mov eax, 1
+    c_emit(elf.syscall())
+    c_emit(c_rm_imm(0, 4, 16))            # add rsp, 16
+    c_emit(c_ret())
+}
+
+# ---------- pipeline ----------
+
+fn c_compile(src) {
+    let p = c_new_parser(c_lex(src))
+    let prog = c_parse_program(p)
+    if p.err != nil {
+        c_die("line " + str(p.errline) + ": " + p.err)
+    }
+    let fns = prog[1]
+    for f in fns {
+        if f[2] in FNS {
+            c_die("line " + str(f[1]) + ": function '" + f[2] + "' is defined twice")
+        }
+        FNS[f[2]] = f
+    }
+    if len(prog[2]) > 0 {
+        c_die("line " + str(prog[2][0][1]) + ": top-level statements are not compiled yet — put everything in fn main()")
+    }
+    if not ("main" in FNS) {
+        c_die("no fn main() — compiled programs start there")
+    }
+    c_reset()
+
+    # entry point comes first: call main, exit with its return value
+    c_call("fn_main")
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_mov_imm(R_RAX, 60))
+    c_emit(elf.syscall())
+
+    c_gen_runtime()
+
+    for name in FNS {
+        c_gen_fn(FNS[name])
+    }
+    c_patch()
+    return elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(CODE)) + CODE
+}
+
+# ---------- driver ----------
+
+# guarded so compile.vix can also be imported as a library (c_compile)
+if ends(program, "compile.vix") {
+    if len(args) != 2 {
+        eprint("usage: vixen compile.vix <in.vix> <out>")
+        exit(2)
+    }
+
+    let src = read(args[0])
+    let image = c_compile(src)
+    write_file(args[1], image)
+    run("chmod +x " + args[1])
+    print("compiled " + args[0] + " -> " + args[1] + " (" + str(len(image)) + " bytes)")
+}
