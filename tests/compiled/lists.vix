@@ -1,0 +1,15 @@
+# compiled by compile.vix into a native x86-64 executable
+fn main() {
+    let l = [1, 2, 3]
+    push(l, 4)
+    print(l)
+    print(len(l))
+    print(l[0])
+    print(l[3])
+    print(2 in l)
+    print(9 in l)
+    let n = [[1, 2], [3, 4]]
+    print(n)
+    print(n[1][0])
+    print([1, 2] + [3])
+}

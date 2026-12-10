@@ -1,0 +1,28 @@
+# compiled by compile.vix into a native x86-64 executable
+fn main() {
+    let total = 0
+    for x, i in [1, 2, 3, 4, 5] {
+        total += x * i
+    }
+    print(total)
+    let s = 0
+    for x, i in [1, 2, 3, 4, 5, 6] {
+        if x == 3 { continue }
+        if x == 6 { break }
+        s += x
+    }
+    print(s)
+    let n = 5
+    let f = 1
+    while n > 1 {
+        f *= n
+        n -= 1
+    }
+    print(f)
+    let w = 0
+    while true {
+        w += 1
+        if w == 4 { break }
+    }
+    print(w)
+}

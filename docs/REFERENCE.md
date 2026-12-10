@@ -50,7 +50,7 @@ vixen --ast script.vix             # dev: dump the parse tree
 
 ## Compiling Vixen
 
-`compile.vix` — the compiler, written in pure Vixen — turns the arithmetic
+`compile.vix` — the compiler, written in pure Vixen — turns the tagged-value
 core of the language into a standalone Linux x86-64 executable, bytes and
 all, through the same emitter `forge.vix` uses:
 
@@ -60,12 +60,21 @@ vixen compile.vix program.vix program
 ```
 
 Compiled programs start at `fn main()` and support: integers (64-bit
-signed), full arithmetic (`+ - * / %`, truncating division), comparisons
+signed), strings and `nil` and `true`/`false`, list literals with `push`,
+indexing (nested too) and `in`, full arithmetic (`+ - * / %`, truncating
+division; `+` also concatenates strings and lists), string indexing and
+3-argument `slice`, `len` / `str` / `int` / `byte` / `floor`, comparisons
 (`== != < <= > >=`), `and` / `or` / `not` (short-circuit), `if` / `else
-if` / `else`, `while`, functions with up to six parameters and full
-recursion, `print(...)` of integers, `exit(n)`, and `#` / `//` comments.
-Strings, lists, maps and the rest of the language are on the compiler's
-roadmap.
+if` / `else`, `while` and `for x, i in list` with `break` / `continue`,
+compound assignment (`+= -= *= /= %=`), functions with up to six parameters
+and full recursion, `print(...)` / `eprint(...)`, `exit(n)`, file I/O
+(`read`, `write_file`, `chmod`), the program's own arguments as the `args`
+list, and `#` / `//` comments.
+
+Small differences from the interpreter, on purpose: `/` always truncates
+(the interpreter promotes to float), booleans print as `1` / `0`, lists
+compare with `==` by identity, and string interpolation `{...}` is not
+compiled yet. Maps and dot access are next on the compiler's roadmap.
 
 ## Values
 

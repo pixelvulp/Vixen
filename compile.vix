@@ -9,19 +9,23 @@
 # the pipeline: Vixen compiles Vixen into bare machine code.
 #
 # This is the foundation of the roadmap's last step, self-compilation.
-# Version 1 compiles the arithmetic core of the language:
+# Version 2 compiles the tagged-value core of the language:
 #
-#   - integer literals and variables (let, assignment)
-#   - arithmetic: + - * / % with precedence and parens
-#   - comparisons: == != < <= > >=   and   and / or / not (short-circuit)
-#   - control flow: if / else if / else, while
+#   - integers, strings, bools, nil, and list literals
+#   - arithmetic and comparison on numbers, + for strings and lists,
+#     string indexing and slicing, len / str / int / byte / floor
+#   - lists: push, index, nested index, `in`, == (by identity)
+#   - control flow: if / else if / else, while with break / continue,
+#     for x, i in list with break / continue
 #   - functions with parameters, return, and full recursion
-#   - print(...) of integers, exit(n), and # // comments
+#   - print / eprint, exit(n), file I/O: read, write_file, chmod
+#   - the program's own arguments as the `args` list
 #
-# Compiled integers are 64-bit signed, like Vixen's. Programs start at
-# fn main(). Everything else in the language (strings, lists, maps, pipes,
-# closures) is on the compiler's roadmap, and joins it one milestone at a
-# time.
+# Values live in one register: nil = 0, an integer n is the odd value
+# 2n+1, and strings/lists are even pointers into one arena. Programs
+# start at fn main(). Still on the compiler's roadmap: maps and dot
+# access, import, string interpolation, and finally compiling this
+# compiler with itself.
 
 import "elf.vix" as elf
 
@@ -37,7 +41,8 @@ fn c_die(msg) {
 # Tokens: {t: kind, v: value, line: n} — kinds: num, ident, kw, op, nl, eof.
 
 let C_KEYWORDS = ["let", "fn", "if", "else", "while", "return",
-                  "print", "exit", "and", "or", "not"]
+                  "print", "exit", "and", "or", "not", "for", "in",
+                  "nil", "true", "false", "break", "continue"]
 
 fn c_is_digit(ch) { return ch >= "0" and ch <= "9" }
 fn c_is_ident_start(ch) {
@@ -45,6 +50,14 @@ fn c_is_ident_start(ch) {
 }
 fn c_is_ident_char(ch) {
     return c_is_ident_start(ch) or c_is_digit(ch)
+}
+
+fn c_escape(ch) {
+    if ch == "n" { return "\n" }
+    if ch == "t" { return "\t" }
+    if ch == "r" { return "\r" }
+    if ch == "0" { return "\0" }
+    return ch
 }
 
 fn c_lex(src) {
@@ -72,6 +85,25 @@ fn c_lex(src) {
             while i < n and src[i] != "\n" { i += 1 }
             continue
         }
+        if ch == "\"" {
+            i += 1
+            let s = ""
+            while i < n and src[i] != "\"" {
+                if src[i] == "\\" {
+                    if i + 1 >= n { c_die("line " + str(line) + ": unfinished escape") }
+                    s += c_escape(src[i + 1])
+                    i += 2
+                    continue
+                }
+                if src[i] == "\n" { c_die("line " + str(line) + ": unterminated string") }
+                s += src[i]
+                i += 1
+            }
+            if i >= n { c_die("line " + str(line) + ": unterminated string") }
+            i += 1
+            push(toks, {t: "str", v: s, line: line})
+            continue
+        }
         if c_is_digit(ch) {
             let start = i
             while i < n and c_is_digit(src[i]) { i += 1 }
@@ -89,14 +121,16 @@ fn c_lex(src) {
         }
         let two = ""
         if i + 1 < n { two = slice(src, i, i + 2) }
-        if two == "==" or two == "!=" or two == "<=" or two == ">=" {
+        if two == "==" or two == "!=" or two == "<=" or two == ">=" or
+           two == "+=" or two == "-=" or two == "*=" or two == "/=" or two == "%=" {
             push(toks, {t: "op", v: two, line: line})
             i += 2
             continue
         }
         if ch == "+" or ch == "-" or ch == "*" or ch == "/" or ch == "%" or
            ch == "(" or ch == ")" or ch == "{" or ch == "}" or ch == "," or
-           ch == "=" or ch == "<" or ch == ">" or ch == ";" {
+           ch == "=" or ch == "<" or ch == ">" or ch == ";" or
+           ch == "[" or ch == "]" or ch == "." {
             push(toks, {t: "op", v: ch, line: line})
             i += 1
             continue
@@ -244,11 +278,46 @@ fn c_parse_stmt(p) {
             let e = c_parse_expr(p)
             return ["exit", line, e]
         }
+        if t.v == "break" {
+            c_next(p)
+            return ["break", line]
+        }
+        if t.v == "continue" {
+            c_next(p)
+            return ["continue", line]
+        }
+        if t.v == "for" {
+            c_next(p)
+            let name = c_peek(p)
+            if not c_expect(p, "ident", nil, "a loop variable after 'for'") { return ["nop"] }
+            let idx_name = nil
+            if c_eat(p, "op", ",") {
+                let t2 = c_peek(p)
+                if not c_expect(p, "ident", nil, "an index name after ','") { return ["nop"] }
+                idx_name = t2.v
+            }
+            if not c_expect(p, "kw", "in", "'in' in a for loop") { return ["nop"] }
+            c_skip_nl(p)
+            let seq = c_parse_expr(p)
+            c_skip_nl(p)
+            let body = c_parse_block(p)
+            return ["forin", line, name.v, idx_name, seq, body]
+        }
         c_fail(p, "unexpected '" + t.v + "'")
         return ["nop"]
     }
     if t.t == "ident" {
-        if p.toks[p.pos + 1].t == "op" and p.toks[p.pos + 1].v == "=" {
+        let nxt = p.toks[p.pos + 1]
+        if nxt.t == "op" and (nxt.v == "+=" or nxt.v == "-=" or nxt.v == "*=" or
+                              nxt.v == "/=" or nxt.v == "%=") {
+            c_next(p)
+            let op = c_next(p).v
+            c_skip_nl(p)
+            let e = c_parse_expr(p)
+            let binop = slice(op, 0, 1)
+            return ["assign", line, t.v, ["binop", line, binop, ["var", line, t.v], e]]
+        }
+        if nxt.t == "op" and nxt.v == "=" {
             c_next(p)
             c_next(p)
             c_skip_nl(p)
@@ -256,6 +325,24 @@ fn c_parse_stmt(p) {
             return ["assign", line, t.v, e]
         }
         let e = c_parse_expr(p)
+        if c_at(p, "op", "=") {
+            if e[0] == "var" {
+                c_next(p)
+                c_skip_nl(p)
+                return ["assign", line, e[2], c_parse_expr(p)]
+            }
+            if e[0] == "index" {
+                c_next(p)
+                c_skip_nl(p)
+                return ["setindex", line, e[2], e[3], c_parse_expr(p)]
+            }
+            if e[0] == "dot" {
+                c_fail(p, "line " + str(line) + ": maps are not compiled yet")
+                return ["nop"]
+            }
+            c_fail(p, "line " + str(line) + ": invalid assignment target")
+            return ["nop"]
+        }
         return ["exprstmt", line, e]
     }
     c_fail(p, "unexpected '" + t.v + "' — a statement starts with let, if, while, return, print, exit or a call")
@@ -321,9 +408,10 @@ fn c_parse_and(p) {
 
 fn c_parse_cmp(p) {
     let e = c_parse_add(p)
-    while c_peek(p).t == "op" and
-          (c_peek(p).v == "==" or c_peek(p).v == "!=" or c_peek(p).v == "<" or
-           c_peek(p).v == "<=" or c_peek(p).v == ">" or c_peek(p).v == ">=") {
+    while (c_peek(p).t == "op" and
+           (c_peek(p).v == "==" or c_peek(p).v == "!=" or c_peek(p).v == "<" or
+            c_peek(p).v == "<=" or c_peek(p).v == ">" or c_peek(p).v == ">=")) or
+          (c_peek(p).t == "kw" and c_peek(p).v == "in") {
         let op = c_next(p)
         c_skip_nl(p)
         e = ["binop", op.line, op.v, e, c_parse_add(p)]
@@ -361,7 +449,30 @@ fn c_parse_unary(p) {
         let line = c_next(p).line
         return ["unop", line, "not", c_parse_unary(p)]
     }
-    return c_parse_primary(p)
+    return c_parse_postfix(p, c_parse_primary(p))
+}
+
+fn c_parse_postfix(p, e) {
+    while true {
+        if c_at(p, "op", "[") {
+            let line = c_next(p).line
+            c_skip_nl(p)
+            let idx = c_parse_expr(p)
+            c_skip_nl(p)
+            c_expect(p, "op", "]", "a closing bracket")
+            e = ["index", line, e, idx]
+            continue
+        }
+        if c_at(p, "op", ".") {
+            let line = c_next(p).line
+            let name = c_peek(p)
+            if not c_expect(p, "ident", nil, "a name after '.'") { return e }
+            e = ["dot", line, e, name.v]
+            continue
+        }
+        break
+    }
+    return e
 }
 
 fn c_parse_primary(p) {
@@ -370,6 +481,26 @@ fn c_parse_primary(p) {
         c_next(p)
         return ["num", t.line, t.v]
     }
+    if t.t == "str" {
+        c_next(p)
+        return ["str", t.line, t.v]
+    }
+    if t.t == "kw" and t.v == "nil" {
+        c_next(p)
+        return ["nil", t.line]
+    }
+    if t.t == "kw" and t.v == "true" {
+        c_next(p)
+        return ["bool", t.line, 1]
+    }
+    if t.t == "kw" and t.v == "false" {
+        c_next(p)
+        return ["bool", t.line, 0]
+    }
+    if t.t == "kw" and t.v == "not" {
+        c_next(p)
+        return ["unop", t.line, "not", c_parse_unary(p)]
+    }
     if t.t == "ident" {
         c_next(p)
         if c_at(p, "op", "(") {
@@ -377,6 +508,22 @@ fn c_parse_primary(p) {
             return ["call", t.line, t.v, args]
         }
         return ["var", t.line, t.v]
+    }
+    if c_at(p, "op", "[") {
+        let line = c_next(p).line
+        let elems = []
+        c_skip_nl(p)
+        if not c_at(p, "op", "]") {
+            while true {
+                push(elems, c_parse_expr(p))
+                c_skip_nl(p)
+                if not c_eat(p, "op", ",") { break }
+                c_skip_nl(p)
+                if c_at(p, "op", "]") { break }
+            }
+        }
+        c_expect(p, "op", "]", "a closing bracket after the list")
+        return ["list", line, elems]
     }
     if c_eat(p, "op", "(") {
         c_skip_nl(p)
@@ -405,6 +552,7 @@ fn c_reset() {
     LABELS = {}
     FIXUPS = []
     LCTR = 0
+    c_data_reset()
 }
 
 fn c_emit(s) { CODE += s }
@@ -417,6 +565,14 @@ fn c_patch() {
     for f in FIXUPS {
         let rel = LABELS[f[1]] - (f[0] + 4)
         CODE = slice(CODE, 0, f[0]) + elf.u32(rel) + slice(CODE, f[0] + 4, len(CODE))
+    }
+    # data references: absolute addresses into the blob after the code.
+    # The blob starts 8-byte aligned so pointers carry the even pointer tag.
+    let pad = (8 - ((elf.CODE_OFF + len(CODE)) % 8)) % 8
+    DATA_PAD = pad
+    for f in DFIX {
+        let addr = elf.BASE + elf.CODE_OFF + len(CODE) + pad + DATA_POS[f[1]]
+        CODE = slice(CODE, 0, f[0]) + elf.u64(addr) + slice(CODE, f[0] + 8, len(CODE))
     }
 }
 fn c_new_label(prefix) {
@@ -481,7 +637,7 @@ fn c_pop(r) {
 # imm32 when the value does not fit in a byte (like sub rsp, big-frame)
 fn c_rm_imm(ext, r, imm) {
     if imm >= -128 and imm <= 127 {
-        return c_rex(1, 0, c_hi(r)) + byte(131) + byte(192 + ext * 8 + (r % 8)) + byte(imm)
+        return c_rex(1, 0, c_hi(r)) + byte(131) + byte(192 + ext * 8 + (r % 8)) + c_b(imm)
     }
     return c_rex(1, 0, c_hi(r)) + byte(129) + byte(192 + ext * 8 + (r % 8)) + elf.u32(imm)
 }
@@ -516,32 +672,217 @@ fn c_call(name) {
 }
 
 # registers: rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6 rdi=7 r8=8 r9=9
+# r10..r15 = 10..15. r13/r14/r15 are reserved in compiled programs:
+# r13 = arena end, r14 = arena bump pointer, r15 = the args list.
 let R_RAX = 0
 let R_RCX = 1
 let R_RDX = 2
 let R_RBX = 3
 let R_RBP = 5
+let R_RSI = 6
 let R_RDI = 7
 let R_R8 = 8
 let R_R9 = 9
+let R_R10 = 10
+let R_R11 = 11
+let R_R12 = 12
+let R_R13 = 13
+let R_R14 = 14
+let R_R15 = 15
 
 # argument registers, System V order
 let C_ARG_REGS = [7, 6, 2, 1, 8, 9]
 
-# signed condition codes: [jcc, setcc]
-let C_CC = {
-    "==": [132, 148],
-    "!=": [133, 149],
-    "<": [140, 156],
-    "<=": [142, 158],
-    ">": [143, 159],
-    ">=": [141, 157]
+# byte() refuses negatives, but encoders need them for disp8/imm8
+fn c_b(n) {
+    while n < 0 { n += 256 }
+    while n > 255 { n -= 256 }
+    return byte(n)
+}
+
+# modrm + displacement for [base + disp]; rsp base gets a SIB byte
+fn c_modrm(reg3, base, disp) {
+    if base == 4 {
+        if disp >= -128 and disp <= 127 {
+            return c_b(64 + (reg3 % 8) * 8 + 4) + byte(36) + c_b(disp)
+        }
+        return c_b(128 + (reg3 % 8) * 8 + 4) + byte(36) + elf.u32(disp)
+    }
+    if disp >= -128 and disp <= 127 {
+        return c_b(64 + (reg3 % 8) * 8 + (base % 8)) + c_b(disp)
+    }
+    return c_b(128 + (reg3 % 8) * 8 + (base % 8)) + elf.u32(disp)
+}
+
+# generic reg <-> [base + disp]: 139 = load, 137 = store, 141 = lea, 59 = cmp
+fn c_mem_rr(op, reg, base, disp) {
+    return c_rex(1, c_hi(reg), c_hi(base)) + c_b(op) + c_modrm(reg, base, disp)
+}
+
+# movzx r64, byte [base + disp]
+fn c_load_zx8(reg, base, disp) {
+    return c_rex(1, c_hi(reg), c_hi(base)) + c_b(15) + c_b(182) + c_modrm(reg, base, disp)
+}
+
+# movzx r64, byte [base + index + disp]
+fn c_load_zx8_midx(reg, base, index, disp) {
+    return c_rex4(1, c_hi(reg), c_hi(index), c_hi(base)) + c_b(15) + c_b(182) +
+           c_b(64 + (reg % 8) * 8 + 4) + c_b((index % 8) * 8 + (base % 8)) + c_b(disp)
+}
+
+# mov reg8, [base + disp] — reg's low byte (al, dl, ...)
+fn c_load_8(reg, base, disp) {
+    return c_rex(0, c_hi(reg), c_hi(base)) + c_b(138) + c_modrm(reg, base, disp)
+}
+
+# group-1 byte ops with an immediate: 0 = add, 5 = sub, 7 = cmp
+fn c_grp8_imm8(ext, r, imm) {
+    return c_rex(0, 0, c_hi(r)) + c_b(128) + c_b(192 + ext * 8 + (r % 8)) + c_b(imm)
+}
+
+fn c_cmp8_imm8(r, imm) {
+    return c_grp8_imm8(7, r, imm)
+}
+
+# mov [base + disp], reg8 (low byte of reg)
+fn c_store_8(reg, base, disp) {
+    return c_rex(0, c_hi(reg), c_hi(base)) + c_b(136) + c_modrm(reg, base, disp)
+}
+
+# mov qword [base + disp], imm32 (sign-extended)
+fn c_store_imm32(base, disp, imm) {
+    return c_rex(1, 0, c_hi(base)) + c_b(199) + c_modrm(0, base, disp) + elf.u32(imm)
+}
+
+# mov byte [base + disp], imm8
+fn c_store_imm8(base, disp, imm) {
+    return c_rex(0, 0, c_hi(base)) + c_b(198) + c_modrm(0, base, disp) + c_b(imm)
+}
+
+# cmp qword [base + disp], imm8
+fn c_cmp_mem_imm(base, disp, imm) {
+    return c_rex(1, 0, c_hi(base)) + c_b(131) + c_modrm(7, base, disp) + c_b(imm)
+}
+
+# 4-bit REX: 0100 WRXB
+fn c_rex4(w, r, x, b) {
+    let v = 64
+    if w == 1 { v += 8 }
+    if r == 1 { v += 4 }
+    if x == 1 { v += 2 }
+    if b == 1 { v += 1 }
+    return byte(v)
+}
+
+# mov reg, [base + index*8 + disp]  (and 137 for the store form)
+fn c_load_midx(reg, base, index, disp) {
+    return c_rex4(1, c_hi(reg), c_hi(index), c_hi(base)) + c_b(139) +
+           c_b(64 + (reg % 8) * 8 + 4) + c_b(192 + (index % 8) * 8 + (base % 8)) + c_b(disp)
+}
+fn c_store_midx(reg, base, index, disp) {
+    return c_rex4(1, c_hi(reg), c_hi(index), c_hi(base)) + c_b(137) +
+           c_b(64 + (reg % 8) * 8 + 4) + c_b(192 + (index % 8) * 8 + (base % 8)) + c_b(disp)
+}
+
+# lea reg, [base + index*scale] — scale in bytes (1 or 8)
+fn c_lea_midx(reg, base, index, scale) {
+    let sc = 0
+    if scale == 8 { sc = 192 }
+    return c_rex4(1, c_hi(reg), c_hi(index), c_hi(base)) + c_b(141) +
+           c_b(4 + (reg % 8) * 8) + c_b(sc + (index % 8) * 8 + (base % 8))
+}
+
+# shifts by one: 209 = D1, /4 = shl, /7 = sar
+fn c_shl1(r) {
+    return c_rex(1, 0, c_hi(r)) + c_b(209) + c_b(224 + (r % 8))
+}
+fn c_sar1(r) {
+    return c_rex(1, 0, c_hi(r)) + c_b(209) + c_b(248 + (r % 8))
+}
+fn c_shl_imm(r, n) {
+    return c_rex(1, 0, c_hi(r)) + c_b(193) + c_b(224 + (r % 8)) + c_b(n)
+}
+fn c_dec(r) {
+    return c_rex(1, 0, c_hi(r)) + c_b(255) + c_b(200 + (r % 8))
+}
+fn c_imul_imm(r, imm) {
+    return c_rex(1, 0, c_hi(r)) + c_b(107) + c_b(192 + (r % 8) * 8 + (r % 8)) + c_b(imm)
+}
+fn c_mov_imm8(r, imm) {
+    return c_rex(0, 0, c_hi(r)) + c_b(176 + (r % 8)) + c_b(imm)
+}
+fn c_test_imm8(r, imm) {
+    return c_rex(0, 0, c_hi(r)) + c_b(246) + c_b(192 + (r % 8)) + c_b(imm)
+}
+fn c_cld() { return byte(252) }
+fn c_rep_movsb() { return byte(243) + byte(164) }
+fn c_rep_movsq() { return byte(243) + byte(72) + byte(165) }
+fn c_xor_al_imm8(imm) { return byte(52) + c_b(imm) }
+fn c_cmp_al_imm8(imm) { return byte(60) + c_b(imm) }
+
+# xor r/m32, r32 — like elf.xor_r32 but safe for r8-r15
+fn c_xor32(a, b) {
+    return c_rex(0, c_hi(a), c_hi(b)) + c_b(49) + c_b(192 + (a % 8) * 8 + (b % 8))
+}
+
+# ---------- data blob (string constants) ----------
+#
+# String constants live in a read-only blob appended after the code in the
+# same load segment, so a constant's address is simply its file offset plus
+# the load base. References are emitted as imm64 placeholders and patched
+# once the final code length is known.
+
+let DATA = ""
+let DATA_POS = {}
+let DFIX = []
+let DATA_PAD = 0
+
+fn c_data_reset() {
+    DATA = ""
+    DATA_POS = {}
+    DFIX = []
+}
+
+fn c_data_str(name, content) {
+    while (len(DATA) % 8) != 0 {
+        DATA += byte(0)
+    }
+    DATA_POS[name] = len(DATA)
+    DATA += elf.u64(2)              # tag: string
+    DATA += elf.u64(len(content))
+    DATA += content
+    while (len(DATA) % 8) != 0 {
+        DATA += byte(0)             # keep the next struct aligned too
+    }
+}
+
+# mov reg, imm64 — the imm64 gets patched to the data address of `name`
+fn c_data_ref(reg, name) {
+    c_emit(c_mov_imm(reg, 0))
+    push(DFIX, [len(CODE) - 8, name])
 }
 
 # ---------- code generation ----------
+#
+# Compiled values are single 64-bit registers:
+#   nil            -> 0
+#   integer v      -> v*2 + 1          (odd — bit 0 is the tag)
+#   string / list  -> even pointer into the arena
+#     string: [tag=2][len][bytes...]
+#     list:   [tag=3][len][cap][items pointer]
+# Comparisons, `not` and `in` produce 0/1 integers (encoded 1/3), so printing
+# a bool shows 1 or 0. Integer division truncates (C semantics), unlike the
+# interpreter's float division.
+#
+# Register conventions: r13 = arena end, r14 = arena bump, r15 = args list.
+# Runtime helpers may clobber rax, rcx, rdx, rsi, rdi, r8-r11 (syscall also
+# kills rcx and r11) and must preserve rbx, rbp, r12-r15. Generated code
+# keeps no values in registers across a call.
 
 let FNS = {}
 let SLOTS = {}
+let BRK_LABEL = nil
+let CONT_LABEL = nil
 
 fn c_slot(name) {
     if name in SLOTS { return SLOTS[name] }
@@ -560,6 +901,17 @@ fn c_collect_slots(stmts) {
         if kind == "let" or kind == "assign" {
             if not (s[2] in SLOTS) { c_add_slot(s[2]) }
         }
+        if kind == "forin" {
+            if not (s[2] in SLOTS) { c_add_slot(s[2]) }
+            if s[3] != nil {
+                if not (s[3] in SLOTS) { c_add_slot(s[3]) }
+            }
+            let seq_slot = "_forseq_" + s[2]
+            let idx_slot = "_fori_" + s[2]
+            if not (seq_slot in SLOTS) { c_add_slot(seq_slot) }
+            if not (idx_slot in SLOTS) { c_add_slot(idx_slot) }
+            c_collect_slots(s[5])
+        }
         if kind == "if" {
             for b in s[2] { c_collect_slots(b[1]) }
             if s[3] != nil { c_collect_slots(s[3]) }
@@ -568,13 +920,55 @@ fn c_collect_slots(stmts) {
     }
 }
 
+fn c_enc_int(v) { return v * 2 + 1 }
+
+# value in rax -> branch to `name` when falsy (cc = 132) or truthy (133)
+fn c_gen_cond_jump(cc, name) {
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_call("rt_truthy")
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    c_jcc(cc, name)
+}
+
+# emit: mov rdi, <rodata msg>; jmp rt_die
+fn c_rt_fail(msg) {
+    let name = c_new_label("dmsg_")
+    c_data_str(name, msg)
+    c_data_ref(R_RDI, name)
+    c_jmp("rt_die")
+}
+
+# pop the r12 guard rt_slice keeps, then die
+fn c_pop_fail_r12(msg) {
+    c_emit(c_pop(R_R12))
+    c_rt_fail(msg)
+}
+
 fn c_gen_expr(e) {
     let kind = e[0]
     if kind == "num" {
-        c_emit(c_mov_imm(R_RAX, e[2]))
+        c_emit(c_mov_imm(R_RAX, c_enc_int(e[2])))
+        return
+    }
+    if kind == "str" {
+        let name = c_new_label("dstr_")
+        c_data_str(name, e[2])
+        c_data_ref(R_RAX, name)
+        return
+    }
+    if kind == "nil" {
+        c_emit(c_mov_imm(R_RAX, 0))
+        return
+    }
+    if kind == "bool" {
+        c_emit(c_mov_imm(R_RAX, c_enc_int(e[2])))
         return
     }
     if kind == "var" {
+        if e[2] == "args" {
+            c_emit(c_rr(137, R_RAX, R_R15))
+            return
+        }
         let off = c_slot(e[2])
         if off == nil {
             c_die("line " + str(e[1]) + ": unknown variable '" + e[2] +
@@ -587,11 +981,47 @@ fn c_gen_expr(e) {
         c_gen_expr(e[3])
         if e[2] == "-" {
             c_emit(c_neg(R_RAX))
+            c_emit(c_rm_imm(0, R_RAX, 2))
         } else {
-            c_emit(c_rr(133, R_RAX, R_RAX))
-            c_emit(c_setcc(148))
-            c_emit(c_movzx_rax_al())
+            c_emit(c_rr(137, R_RDI, R_RAX))
+            c_call("rt_not")
         }
+        return
+    }
+    if kind == "index" {
+        c_gen_expr(e[2])
+        c_emit(c_push(R_RAX))              # target survives index evaluation
+        c_gen_expr(e[3])
+        c_emit(c_rr(137, R_RSI, R_RAX))
+        c_emit(c_pop(R_RDI))
+        c_call("rt_index")
+        return
+    }
+    if kind == "dot" {
+        c_die("line " + str(e[1]) + ": maps are not compiled yet — a coming Vixen release will fetch them")
+    }
+    if kind == "list" {
+        let elems = e[2]
+        let n = len(elems)
+        for a in elems {
+            c_gen_expr(a)
+            c_emit(c_push(R_RAX))
+        }
+        c_emit(c_mov_imm(R_RDI, n * 8 + 16))
+        c_call("rt_alloc")
+        c_emit(c_rr(137, R_R8, R_RAX))
+        let i = n - 1
+        while i >= 0 {
+            c_emit(c_pop(R_RAX))
+            c_emit(c_mem_rr(137, R_RAX, R_R8, i * 8))
+            i -= 1
+        }
+        c_emit(c_mov_imm(R_RDI, 32))
+        c_call("rt_alloc")
+        c_emit(c_store_imm32(R_RAX, 0, 3))
+        c_emit(c_store_imm32(R_RAX, 8, n))
+        c_emit(c_store_imm32(R_RAX, 16, n))
+        c_emit(c_mem_rr(137, R_R8, R_RAX, 24))
         return
     }
     if kind == "binop" {
@@ -600,15 +1030,13 @@ fn c_gen_expr(e) {
             let lfalse = c_new_label("and_false_")
             let lend = c_new_label("and_end_")
             c_gen_expr(e[3])
-            c_emit(c_rr(133, R_RAX, R_RAX))
-            c_jcc(132, lfalse)
+            c_gen_cond_jump(132, lfalse)
             c_gen_expr(e[4])
-            c_emit(c_rr(133, R_RAX, R_RAX))
-            c_jcc(132, lfalse)
-            c_emit(c_mov_imm(R_RAX, 1))
+            c_gen_cond_jump(132, lfalse)
+            c_emit(c_mov_imm(R_RAX, 3))
             c_jmp(lend)
             c_label(lfalse)
-            c_emit(c_mov_imm(R_RAX, 0))
+            c_emit(c_mov_imm(R_RAX, 1))
             c_label(lend)
             return
         }
@@ -616,36 +1044,45 @@ fn c_gen_expr(e) {
             let ltrue = c_new_label("or_true_")
             let lend = c_new_label("or_end_")
             c_gen_expr(e[3])
-            c_emit(c_rr(133, R_RAX, R_RAX))
-            c_jcc(133, ltrue)
+            c_gen_cond_jump(133, ltrue)
             c_gen_expr(e[4])
-            c_emit(c_rr(133, R_RAX, R_RAX))
-            c_jcc(133, ltrue)
-            c_emit(c_mov_imm(R_RAX, 0))
+            c_gen_cond_jump(133, ltrue)
+            c_emit(c_mov_imm(R_RAX, 1))
             c_jmp(lend)
             c_label(ltrue)
-            c_emit(c_mov_imm(R_RAX, 1))
+            c_emit(c_mov_imm(R_RAX, 3))
             c_label(lend)
             return
         }
-        c_gen_expr(e[3])
-        c_emit(c_push(R_RAX))
-        c_gen_expr(e[4])
-        c_emit(c_rr(137, R_RCX, R_RAX))
-        c_emit(c_pop(R_RAX))
-        if op == "+" { c_emit(c_rr(1, R_RAX, R_RCX)) }
-        else if op == "-" { c_emit(c_rr(41, R_RAX, R_RCX)) }
-        else if op == "*" { c_emit(c_imul(R_RAX, R_RCX)) }
-        else if op == "/" or op == "%" {
-            c_emit(c_cqo())
-            c_emit(c_idiv(R_RCX))
-            if op == "%" { c_emit(c_rr(137, R_RAX, R_RDX)) }
-        } else {
-            let cc = C_CC[op]
-            c_emit(c_rr(57, R_RAX, R_RCX))
-            c_emit(c_setcc(cc[1]))
-            c_emit(c_movzx_rax_al())
+        if op == "in" {
+            c_gen_expr(e[4])
+            c_emit(c_push(R_RAX))
+            c_gen_expr(e[3])
+            c_emit(c_rr(137, R_RSI, R_RAX))
+            c_emit(c_pop(R_RDI))
+            c_call("rt_contains")
+            return
         }
+        c_gen_expr(e[3])
+        c_emit(c_push(R_RAX))              # lhs survives rhs evaluation
+        c_gen_expr(e[4])
+        c_emit(c_rr(137, R_RSI, R_RAX))
+        c_emit(c_pop(R_RDI))
+        if op == "+" { c_call("rt_add") }
+        else if op == "-" { c_call("rt_sub") }
+        else if op == "*" { c_call("rt_mul") }
+        else if op == "/" { c_call("rt_div") }
+        else if op == "%" { c_call("rt_mod") }
+        else if op == "==" { c_call("rt_eq") }
+        else if op == "!=" {
+            c_call("rt_eq")
+            c_emit(c_xor_al_imm8(2))
+        }
+        else if op == "<" { c_call("rt_lt") }
+        else if op == "<=" { c_call("rt_le") }
+        else if op == ">" { c_call("rt_gt") }
+        else if op == ">=" { c_call("rt_ge") }
+        else { c_die("cannot compile operator: " + op) }
         return
     }
     if kind == "call" { c_gen_call(e); return }
@@ -655,36 +1092,92 @@ fn c_gen_expr(e) {
 fn c_gen_call(e) {
     let name = e[2]
     let args = e[3]
-    if name == "print" {
+    let line = e[1]
+    if name == "print" or name == "eprint" {
+        let fd = 1
+        if name == "eprint" { fd = 2 }
         for a, i in args {
             if i > 0 {
-                c_emit(c_mov_imm(R_RDI, 32))
+                c_emit(c_mov_imm8(R_RDI, 32))
+                c_emit(elf.mov_r32_imm(6, fd))
                 c_call("rt_putc")
             }
             c_gen_expr(a)
             c_emit(c_rr(137, R_RDI, R_RAX))
-            c_call("rt_puti")
+            c_emit(elf.mov_r32_imm(2, fd))
+            c_call("rt_print")
         }
-        c_emit(c_mov_imm(R_RDI, 10))
+        c_emit(c_mov_imm8(R_RDI, 10))
+        c_emit(elf.mov_r32_imm(6, fd))
         c_call("rt_putc")
+        c_emit(c_mov_imm(R_RAX, 0))
         return
     }
     if name == "exit" {
+        if len(args) != 1 {
+            c_die("line " + str(line) + ": exit() takes 1 argument, got " + str(len(args)))
+        }
         c_gen_expr(args[0])
         c_emit(c_rr(137, R_RDI, R_RAX))
-        c_emit(c_mov_imm(R_RAX, 60))
-        c_emit(elf.syscall())
+        c_call("rt_exit")
+        return
+    }
+    if name == "floor" {
+        if len(args) != 1 {
+            c_die("line " + str(line) + ": floor() takes 1 argument, got " + str(len(args)))
+        }
+        c_gen_expr(args[0])
+        return
+    }
+    if name == "slice" {
+        if len(args) != 3 {
+            c_die("line " + str(line) + ": slice() takes 3 arguments in compiled code, got " + str(len(args)))
+        }
+        c_gen_expr(args[0])
+        c_emit(c_push(R_RAX))
+        c_gen_expr(args[1])
+        c_emit(c_push(R_RAX))
+        c_gen_expr(args[2])
+        c_emit(c_rr(137, R_RDX, R_RAX))
+        c_emit(c_pop(R_RSI))
+        c_emit(c_pop(R_RDI))
+        c_call("rt_slice")
+        return
+    }
+    let one = {"len": "rt_len", "int": "rt_int", "str": "rt_str",
+               "byte": "rt_byte", "read": "rt_read"}
+    let two = {"push": "rt_push", "write_file": "rt_write_file", "chmod": "rt_chmod"}
+    if name in one {
+        if len(args) != 1 {
+            c_die("line " + str(line) + ": " + name + "() takes 1 argument, got " + str(len(args)))
+        }
+        c_gen_expr(args[0])
+        c_emit(c_rr(137, R_RDI, R_RAX))
+        c_call(one[name])
+        return
+    }
+    if name in two {
+        if len(args) != 2 {
+            c_die("line " + str(line) + ": " + name + "() takes 2 arguments, got " + str(len(args)))
+        }
+        c_gen_expr(args[0])
+        c_emit(c_push(R_RAX))
+        c_gen_expr(args[1])
+        c_emit(c_rr(137, R_RSI, R_RAX))
+        c_emit(c_pop(R_RDI))
+        c_call(two[name])
         return
     }
     if not (name in FNS) {
-        c_die("line " + str(e[1]) + ": call to unknown function '" + name + "'")
+        c_die("line " + str(line) + ": call to unknown function '" + name +
+              "' — compiled programs know the builtins: print eprint exit len slice push int str byte floor read write_file chmod")
     }
     if len(args) != len(FNS[name][3]) {
-        c_die("line " + str(e[1]) + ": " + name + "() takes " +
+        c_die("line " + str(line) + ": " + name + "() takes " +
               str(len(FNS[name][3])) + " argument(s), got " + str(len(args)))
     }
     if len(args) > 6 {
-        c_die("line " + str(e[1]) + ": more than 6 arguments is not compiled yet")
+        c_die("line " + str(line) + ": more than 6 arguments is not compiled yet")
     }
     for a, i in args {
         c_gen_expr(a)
@@ -709,6 +1202,73 @@ fn c_gen_stmt(s) {
         c_emit(c_store(R_RAX, c_slot(s[2])))
         return
     }
+    if kind == "setindex" {
+        c_gen_expr(s[2])
+        c_emit(c_push(R_RAX))
+        c_gen_expr(s[3])
+        c_emit(c_push(R_RAX))
+        c_gen_expr(s[4])
+        c_emit(c_rr(137, R_RDX, R_RAX))
+        c_emit(c_pop(R_RSI))
+        c_emit(c_pop(R_RDI))
+        c_call("rt_setindex")
+        return
+    }
+    if kind == "break" {
+        if BRK_LABEL == nil {
+            c_die("line " + str(s[1]) + ": break outside a loop — the fox is not in the trap yet")
+        }
+        c_jmp(BRK_LABEL)
+        return
+    }
+    if kind == "continue" {
+        if CONT_LABEL == nil {
+            c_die("line " + str(s[1]) + ": continue outside a loop — the fox keeps running")
+        }
+        c_jmp(CONT_LABEL)
+        return
+    }
+    if kind == "forin" {
+        let seq_slot = "_forseq_" + s[2]
+        let idx_slot = "_fori_" + s[2]
+        c_gen_expr(s[4])
+        c_emit(c_store(R_RAX, c_slot(seq_slot)))
+        c_emit(c_mov_imm(R_RAX, 1))
+        c_emit(c_store(R_RAX, c_slot(idx_slot)))
+        let lstart = c_new_label("for_start_")
+        let lcont = c_new_label("for_cont_")
+        let lend = c_new_label("for_end_")
+        c_label(lstart)
+        c_emit(c_load(R_RAX, c_slot(seq_slot)))
+        c_emit(c_load(R_RCX, c_slot(idx_slot)))
+        c_emit(c_sar1(R_RCX))              # idx slot is encoded; len is raw
+        c_emit(c_mem_rr(59, R_RCX, R_RAX, 8))
+        c_jcc(141, lend)
+        c_emit(c_load(R_RAX, c_slot(seq_slot)))
+        c_emit(c_rr(137, R_RDI, R_RAX))
+        c_emit(c_load(R_RAX, c_slot(idx_slot)))
+        c_emit(c_rr(137, R_RSI, R_RAX))
+        c_call("rt_index")
+        c_emit(c_store(R_RAX, c_slot(s[2])))
+        if s[3] != nil {
+            c_emit(c_load(R_RAX, c_slot(idx_slot)))
+            c_emit(c_store(R_RAX, c_slot(s[3])))
+        }
+        let save_brk = BRK_LABEL
+        let save_cont = CONT_LABEL
+        BRK_LABEL = lend
+        CONT_LABEL = lcont
+        for st in s[5] { c_gen_stmt(st) }
+        BRK_LABEL = save_brk
+        CONT_LABEL = save_cont
+        c_label(lcont)
+        c_emit(c_load(R_RAX, c_slot(idx_slot)))
+        c_emit(c_rm_imm(0, R_RAX, 2))
+        c_emit(c_store(R_RAX, c_slot(idx_slot)))
+        c_jmp(lstart)
+        c_label(lend)
+        return
+    }
     if kind == "exprstmt" {
         c_gen_expr(s[2])
         return
@@ -722,11 +1282,10 @@ fn c_gen_stmt(s) {
     if kind == "if" {
         let lend = c_new_label("if_end_")
         let branches = s[2]
-        for b, i in branches {
+        for b in branches {
             let lnext = c_new_label("if_else_")
             c_gen_expr(b[0])
-            c_emit(c_rr(133, R_RAX, R_RAX))
-            c_jcc(132, lnext)
+            c_gen_cond_jump(132, lnext)
             for st in b[1] { c_gen_stmt(st) }
             c_jmp(lend)
             c_label(lnext)
@@ -742,9 +1301,14 @@ fn c_gen_stmt(s) {
         let lend = c_new_label("while_end_")
         c_label(lstart)
         c_gen_expr(s[2])
-        c_emit(c_rr(133, R_RAX, R_RAX))
-        c_jcc(132, lend)
+        c_gen_cond_jump(132, lend)
+        let save_brk = BRK_LABEL
+        let save_cont = CONT_LABEL
+        BRK_LABEL = lend
+        CONT_LABEL = lstart
         for st in s[3] { c_gen_stmt(st) }
+        BRK_LABEL = save_brk
+        CONT_LABEL = save_cont
         c_jmp(lstart)
         c_label(lend)
         return
@@ -782,7 +1346,7 @@ fn c_gen_fn(node) {
         c_emit(c_store(C_ARG_REGS[i], c_slot(prm)))
     }
     for st in body { c_gen_stmt(st) }
-    c_emit(c_mov_imm(R_RAX, 0))            # falling off the end returns 0
+    c_emit(c_mov_imm(R_RAX, 0))            # falling off the end returns nil
     c_label("fn_" + name + "_end")
     c_emit(c_rr(137, 4, R_RBP))            # mov rsp, rbp
     c_emit(byte(93))                       # pop rbp
@@ -791,68 +1355,1004 @@ fn c_gen_fn(node) {
 
 # ---------- runtime ----------
 #
-# Two small routines emitted as machine code into every compiled program.
-# rt_puti prints the signed 64-bit integer in rdi: it converts on the stack
-# (the code page is readable+executable, not writable) and calls write(2).
-# rt_putc prints the single byte in rdi. Neither clobbers caller values the
-# generated code relies on, because the codegen keeps nothing in registers
-# across a call.
+# Emitted into every compiled program. Helpers follow the register contract
+# above: clobber rax/rcx/rdx/rsi/rdi/r8-r11 freely, preserve rbx/rbp/r12-r15.
+# The arena is one 64MB anonymous mmap; allocation bumps a pointer, so
+# compiled programs never free — fine for scripts.
 
-fn c_gen_runtime() {
-    # rt_puti: rdi = value
-    c_label("rt_puti")
+fn c_rt_prologue() {
     c_emit(byte(85))                       # push rbp
     c_emit(c_rr(137, R_RBP, 4))            # mov rbp, rsp
-    c_emit(c_rm_imm(5, 4, 64))            # sub rsp, 64
-    c_emit(c_rr(137, R_RBX, R_RDI))        # mov rbx, rdi
-    c_emit(c_mov_imm(R_R8, 0))             # neg flag = 0
-    c_emit(c_rr(133, R_RBX, R_RBX))        # test rbx, rbx
-    let lpos = c_new_label("puti_pos_")
-    c_jcc(137, lpos)                       # jns
-    c_emit(c_mov_imm(R_R8, 1))
-    c_emit(c_neg(R_RBX))
-    c_label(lpos)
-    c_emit(c_rr(137, R_R9, R_RBP))         # mov r9, rbp
-    c_emit(c_rm_imm(5, R_R9, 8))          # sub r9, 8  (store digits downward)
-    c_emit(c_rr(137, R_RAX, R_RBX))        # mov rax, rbx
-    let lloop = c_new_label("puti_loop_")
-    c_label(lloop)
-    c_emit(elf.xor_r32(2, 2))              # xor edx, edx
-    c_emit(elf.mov_r32_imm(1, 10))         # mov ecx, 10
-    c_emit(c_div(R_RCX))                   # div rcx — rax=quot, rdx=digit
-    c_emit(c_rm_imm(0, R_RDX, 48))        # add rdx, 48 ('0')
-    c_emit(c_rex(1, 0, 1) + byte(136) + byte(17))  # mov [r9], dl
-    c_emit(c_rex(1, 0, 1) + byte(255) + byte(201))       # dec r9
-    c_emit(c_rr(133, R_RAX, R_RAX))        # test rax, rax
-    c_jcc(133, lloop)                      # jnz
-    let lwrite = c_new_label("puti_write_")
-    c_emit(c_rr(133, R_R8, R_R8))          # test r8, r8
-    c_jcc(132, lwrite)                     # jz
-    c_emit(c_rex(1, 0, 1) + byte(198) + byte(1) + byte(45))  # mov byte [r9], '-'
-    c_emit(c_rex(1, 0, 1) + byte(255) + byte(201))       # dec r9
-    c_label(lwrite)
-    c_emit(c_rr(137, R_RDX, R_RBP))        # mov rdx, rbp
-    c_emit(c_rm_imm(5, R_RDX, 8))         # sub rdx, 8
-    c_emit(c_rr(41, R_RDX, R_R9))          # sub rdx, r9  (length)
-    c_emit(c_rr(137, 6, R_R9))             # mov rsi, r9
-    c_emit(byte(72) + byte(255) + byte(198))  # inc rsi — r9 sits below the digits
-    c_emit(elf.mov_r32_imm(7, 1))          # mov edi, 1
-    c_emit(elf.mov_r32_imm(0, 1))          # mov eax, 1 (sys_write)
-    c_emit(elf.syscall())
-    c_emit(c_rm_imm(0, 4, 64))            # add rsp, 64
+}
+
+fn c_rt_epilogue() {
+    c_emit(c_rr(137, 4, R_RBP))            # mov rsp, rbp
     c_emit(byte(93))                       # pop rbp
+}
+
+fn c_gen_runtime() {
+    # the shared "nil" string used by print and str()
+    c_data_str("d_nil", "nil")
+
+    # rt_init: mmap the arena (64MB) -> r13 = end, r14 = bump
+    c_label("rt_init")
+    c_emit(c_mov_imm(R_RDI, 0))
+    c_emit(c_mov_imm(R_RSI, 67108864))
+    c_emit(c_mov_imm(R_RDX, 3))
+    c_emit(c_mov_imm(R_R10, 34))
+    c_emit(c_mov_imm(R_R8, -1))
+    c_emit(c_mov_imm(R_R9, 0))
+    c_emit(c_mov_imm(R_RAX, 9))
+    c_emit(elf.syscall())
+    c_emit(c_rr(137, R_R13, R_RAX))
+    c_emit(c_rr(137, R_R14, R_RAX))        # both saved before rax is reused
+    c_emit(c_mov_imm(R_RAX, 67108864))
+    c_emit(c_rr(1, R_R13, R_RAX))
     c_emit(c_ret())
 
-    # rt_putc: rdi = byte
-    c_label("rt_putc")
-    c_emit(c_rm_imm(5, 4, 16))            # sub rsp, 16
-    c_emit(byte(64) + byte(136) + byte(60) + byte(36))  # mov [rsp], dil
-    c_emit(elf.mov_r32_imm(2, 1))          # mov edx, 1
-    c_emit(c_rr(137, 6, 4))                # mov rsi, rsp
-    c_emit(elf.mov_r32_imm(7, 1))          # mov edi, 1
-    c_emit(elf.mov_r32_imm(0, 1))          # mov eax, 1
+    # rt_alloc: rdi = byte count -> rax = 16-byte-aligned arena pointer
+    c_label("rt_alloc")
+    c_emit(c_rm_imm(0, R_RDI, 15))
+    c_emit(c_rm_imm(4, R_RDI, -16))
+    c_emit(c_rr(137, R_RAX, R_R14))        # mov rax, r14
+    c_emit(c_rr(1, R_R14, R_RDI))          # add r14, rdi
+    c_emit(c_rr(57, R_R14, R_R13))         # cmp r14, r13
+    let lok = c_new_label("alloc_ok_")
+    c_jcc(134, lok)                        # jbe
+    c_rt_fail("the vixen dug too deep: out of memory")
+    c_label(lok)
+    c_emit(c_ret())
+
+    # rt_die: rdi = string struct -> stderr + exit(1)
+    c_label("rt_die")
+    c_emit(c_mem_rr(139, R_RDX, R_RDI, 8))
+    c_emit(c_mem_rr(141, R_RSI, R_RDI, 16))
+    c_emit(elf.mov_r32_imm(7, 2))
+    c_emit(c_mov_imm(R_RAX, 1))
     c_emit(elf.syscall())
-    c_emit(c_rm_imm(0, 4, 16))            # add rsp, 16
+    c_emit(elf.mov_r32_imm(7, 1))
+    c_emit(c_mov_imm(R_RAX, 60))
+    c_emit(elf.syscall())
+
+    # rt_writestr: rdi = string struct, esi = fd
+    c_label("rt_writestr")
+    c_emit(c_mem_rr(139, R_RDX, R_RDI, 8))
+    c_emit(c_mem_rr(141, R_R9, R_RDI, 16)) # bytes — r9 keeps them safe
+    c_emit(c_rr(137, R_RDI, R_RSI))        # mov edi, esi (fd)
+    c_emit(c_rr(137, R_RSI, R_R9))
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(elf.syscall())
+    c_emit(c_ret())
+
+    # rt_putc: rdi = byte, esi = fd
+    c_label("rt_putc")
+    c_emit(c_rm_imm(5, 4, 16))
+    c_emit(c_store_8(R_RDI, 4, 0))         # mov [rsp], dil
+    c_emit(c_rr(137, R_RDI, R_RSI))        # mov edi, esi (fd) — before rsi is reused
+    c_emit(elf.mov_r32_imm(2, 1))
+    c_emit(c_rr(137, R_RSI, 4))            # mov rsi, rsp
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(elf.syscall())
+    c_emit(c_rm_imm(0, 4, 16))
+    c_emit(c_ret())
+
+    # rt_dec: rdi = raw int64, rsi = buffer (>= 21 bytes) -> rax = length
+    c_label("rt_dec")
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_xor32(8, 8))              # neg flag
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lpos = c_new_label("dec_pos_")
+    c_jcc(137, lpos)                       # jns
+    c_emit(c_mov_imm(R_R8, 1))
+    c_emit(c_neg(R_RAX))
+    c_label(lpos)
+    c_emit(c_mov_imm(R_R9, 10))
+    c_emit(c_mem_rr(141, R_RCX, R_RSI, 20))  # digits written downward from buf+20
+    let lloop = c_new_label("dec_loop_")
+    c_label(lloop)
+    c_emit(c_xor32(2, 2))
+    c_emit(c_div(R_R9))
+    c_emit(c_rm_imm(0, R_RDX, 48))
+    c_emit(c_store_8(R_RDX, R_RCX, 0))
+    c_emit(c_dec(R_RCX))
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    c_jcc(133, lloop)
+    c_emit(c_rr(133, R_R8, R_R8))
+    let lns = c_new_label("dec_nosign_")
+    c_jcc(132, lns)
+    c_emit(c_store_imm8(R_RCX, 0, 45))
+    c_emit(c_dec(R_RCX))
+    c_label(lns)
+    c_emit(c_mem_rr(141, R_RAX, R_RSI, 20))
+    c_emit(c_rr(41, R_RAX, R_RCX))
+    c_emit(c_ret())
+
+    # rt_puti_dec: rdi = raw int64, esi = fd
+    c_label("rt_puti_dec")
+    c_rt_prologue()
+    c_emit(c_rm_imm(5, 4, 32))
+    c_emit(c_rr(137, R_R11, R_RSI))        # fd
+    c_emit(c_mem_rr(141, R_RSI, R_RBP, -32))
+    c_call("rt_dec")
+    c_emit(c_rr(137, R_RDX, R_RAX))         # length
+    c_emit(c_mem_rr(141, R_RSI, R_RBP, -32))
+    c_emit(c_rm_imm(0, R_RSI, 21))
+    c_emit(c_rr(41, R_RSI, R_RAX))          # rsi = buf + 21 - length
+    c_emit(c_rr(137, R_RDI, R_R11))
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(elf.syscall())
+    c_emit(c_rm_imm(0, 4, 32))
+    c_rt_epilogue()
+    c_emit(c_ret())
+
+    # rt_print: rdi = value, edx = fd (recursive for lists)
+    c_label("rt_print")
+    c_emit(c_push(R_RBP))
+    c_emit(c_push(R_RBX))
+    c_emit(c_rr(137, R_RBX, R_RDX))        # fd
+    c_emit(c_rr(137, R_RBP, 4))            # mov rbp, rsp
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let lnotnil = c_new_label("prt_notnil_")
+    c_jcc(133, lnotnil)
+    c_data_ref(R_RDI, "d_nil")
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_writestr")
+    let ldone = c_new_label("prt_done_")
+    c_jmp(ldone)
+    c_label(lnotnil)
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lint = c_new_label("prt_int_")
+    c_jcc(133, lint)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    let lstr = c_new_label("prt_str_")
+    c_jcc(132, lstr)
+    # list: "[e1, e2, ...]"
+    c_emit(c_push(R_RDI))                  # list at [rbp-8]
+    c_emit(c_mov_imm8(R_RDI, 91))
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_putc")
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RCX, R_RAX, 8)) # len
+    c_emit(c_push(R_RCX))                  # len at [rbp-16] (syscall kills rcx)
+    c_emit(c_mem_rr(139, R_R8, R_RAX, 24)) # items
+    c_emit(c_mov_imm(R_R9, 0))
+    let lloop2 = c_new_label("prt_loop_")
+    c_label(lloop2)
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -16))
+    c_emit(c_rr(57, R_R9, R_RCX))
+    let lendl = c_new_label("prt_endl_")
+    c_jcc(141, lendl)
+    let lsep = c_new_label("prt_sep_")
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(132, lsep)
+    c_emit(c_mov_imm8(R_RDI, 44))
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_putc")
+    c_emit(c_mov_imm8(R_RDI, 32))
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_putc")
+    c_label(lsep)
+    c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))
+    c_emit(c_push(R_RCX))
+    c_emit(c_push(R_R8))
+    c_emit(c_push(R_R9))
+    c_emit(c_rr(137, R_RDX, R_RBX))
+    c_call("rt_print")
+    c_emit(c_pop(R_R9))
+    c_emit(c_pop(R_R8))
+    c_emit(c_pop(R_RCX))
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_jmp(lloop2)
+    c_label(lendl)
+    c_emit(c_mov_imm8(R_RDI, 93))
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_putc")
+    c_emit(c_rm_imm(0, 4, 16))             # drop len + list slots
+    c_jmp(ldone)
+    c_label(lstr)
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_writestr")
+    c_jmp(ldone)
+    c_label(lint)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_puti_dec")
+    c_label(ldone)
+    c_emit(c_pop(R_RBX))
+    c_emit(c_pop(R_RBP))
+    c_emit(c_ret())
+
+    # rt_truthy: rdi = value -> rax = raw 0/1
+    c_label("rt_truthy")
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let lfalse = c_new_label("tru_f_")
+    c_jcc(132, lfalse)
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lptr = c_new_label("tru_ptr_")
+    c_jcc(132, lptr)
+    c_emit(c_rm_imm(7, R_RDI, 1))          # cmp rdi, 1 — encoded int 0 is falsy
+    c_jcc(132, lfalse)
+    let ltrue = c_new_label("tru_t_")
+    c_jmp(ltrue)
+    c_label(lptr)
+    c_emit(c_cmp_mem_imm(R_RDI, 8, 0))
+    c_jcc(132, lfalse)
+    c_label(ltrue)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lfalse)
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_ret())
+
+    # rt_not: rdi = value -> encoded bool
+    c_label("rt_not")
+    c_call("rt_truthy")
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lwas = c_new_label("not_was_")
+    c_jcc(133, lwas)
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(c_ret())
+    c_label(lwas)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
+
+    # rt_concat: rdi, rsi = strings -> new string (also the string path of +)
+    c_label("rt_concat")
+    c_rt_prologue()
+    c_emit(c_push(R_RDI))                  # [rbp-8] src1
+    c_emit(c_push(R_RSI))                  # [rbp-16] src2
+    c_emit(c_mem_rr(139, R_R11, R_RDI, 8))
+    c_emit(c_mem_rr(139, R_RCX, R_RSI, 8))
+    c_emit(c_rr(1, R_R11, R_RCX))          # total byte count
+    c_emit(c_rr(137, R_RDI, R_R11))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                     # preserves r11
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R11, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_mem_rr(139, R_RSI, R_RBP, -8))
+    c_emit(c_mem_rr(141, R_RSI, R_RSI, 16))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(c_mem_rr(139, R_RSI, R_RBP, -16))
+    c_emit(c_mem_rr(141, R_RSI, R_RSI, 16))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -16))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))
+    c_emit(c_rep_movsb())
+    c_rt_epilogue()
+    c_emit(c_ret())
+
+    # rt_listcat: rdi, rsi = lists -> new list with both sets of items
+    c_label("rt_listcat")
+    c_rt_prologue()
+    c_emit(c_push(R_RDI))                  # [rbp-8] a
+    c_emit(c_push(R_RSI))                  # [rbp-16] b
+    c_emit(c_mem_rr(139, R_R11, R_RDI, 8))
+    c_emit(c_mem_rr(139, R_RCX, R_RSI, 8))
+    c_emit(c_rr(1, R_R11, R_RCX))          # total len (raw)
+    c_emit(c_rr(137, R_RDI, R_R11))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_call("rt_alloc")                     # items array, preserves r11
+    c_emit(c_push(R_RAX))                  # [rbp-24] items
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_mem_rr(139, R_RSI, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RSI, R_RSI, 24)) # a.items (lists keep items at +24)
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))
+    c_emit(c_cld())
+    c_emit(c_rep_movsq())
+    c_emit(c_mem_rr(139, R_RDI, R_RBP, -24))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8)) # a.len
+    c_emit(c_shl_imm(R_RCX, 3))
+    c_emit(c_rr(1, R_RDI, R_RCX))
+    c_emit(c_mem_rr(139, R_RSI, R_RBP, -16))
+    c_emit(c_mem_rr(139, R_RSI, R_RSI, 24)) # b.items
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -16))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))
+    c_emit(c_rep_movsq())
+    c_emit(c_mov_imm(R_RDI, 32))
+    c_call("rt_alloc")                     # list struct, preserves r11
+    c_emit(c_store_imm32(R_RAX, 0, 3))
+    c_emit(c_mem_rr(137, R_R11, R_RAX, 8))
+    c_emit(c_mem_rr(137, R_R11, R_RAX, 16))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 24))
+    c_rt_epilogue()
+    c_emit(c_ret())
+
+    # rt_add: numbers add, strings concatenate, lists concatenate
+    c_label("rt_add")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let ladd_i = c_new_label("add_int_")
+    c_jcc(133, ladd_i)
+    c_emit(c_rr(133, R_RDI, R_RDI))        # rdi even: nil is an error
+    let ladd_e = c_new_label("add_err_")
+    c_jcc(132, ladd_e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(133, ladd_e)                     # even + odd mix
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let ladd_s = c_new_label("add_str_")
+    c_jcc(133, ladd_s)                     # not a list -> string concat
+    c_emit(c_cmp_mem_imm(R_RSI, 0, 3))
+    c_jcc(133, ladd_e)                     # list + non-list
+    c_jmp("rt_listcat")
+    c_label(ladd_s)
+    c_jmp("rt_concat")
+    c_label(ladd_i)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, ladd_e)                     # odd + even mix
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_rr(1, R_RAX, R_RSI))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(ladd_e)
+    c_rt_fail("type error: + wants two numbers or two strings")
+
+    # rt_sub: numbers only
+    c_label("rt_sub")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lsub_e = c_new_label("sub_err_")
+    c_jcc(132, lsub_e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, lsub_e)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_rr(41, R_RAX, R_RSI))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lsub_e)
+    c_rt_fail("type error: - wants two numbers")
+
+    # rt_mul: numbers only
+    c_label("rt_mul")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lmul_e = c_new_label("mul_err_")
+    c_jcc(132, lmul_e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, lmul_e)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_imul(R_RAX, R_RSI))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lmul_e)
+    c_rt_fail("type error: * wants two numbers")
+
+    # rt_div: truncating integer division (guarded against zero)
+    c_label("rt_div")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let ldv_e = c_new_label("div_err_")
+    c_jcc(132, ldv_e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, ldv_e)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    let ldz = c_new_label("div_zero_")
+    c_jcc(132, ldz)
+    c_emit(c_rr(137, R_RAX, R_RDI))        # dividend into rax for idiv
+    c_emit(c_cqo())
+    c_emit(c_idiv(R_RSI))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(ldz)
+    c_rt_fail("division by zero — the fox bit its own tail")
+    c_label(ldv_e)
+    c_rt_fail("type error: / wants two numbers")
+
+    # rt_mod: truncating remainder (guarded against zero)
+    c_label("rt_mod")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lmd_e = c_new_label("mod_err_")
+    c_jcc(132, lmd_e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, lmd_e)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    let lmdz = c_new_label("mod_zero_")
+    c_jcc(132, lmdz)
+    c_emit(c_rr(137, R_RAX, R_RDI))        # dividend into rax for idiv
+    c_emit(c_cqo())
+    c_emit(c_idiv(R_RSI))
+    c_emit(c_rr(137, R_RAX, R_RDX))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lmdz)
+    c_rt_fail("division by zero — the fox bit its own tail")
+    c_label(lmd_e)
+    c_rt_fail("type error: % wants two numbers")
+
+    # rt_eq: rdi, rsi -> encoded bool. Strings compare byte-wise,
+    # lists by identity.
+    c_label("rt_eq")
+    c_emit(c_rr(57, R_RDI, R_RSI))         # cmp rdi, rsi
+    let lq = c_new_label("eq_ne_")
+    c_jcc(133, lq)
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(c_ret())
+    c_label(lq)
+    let lef = c_new_label("eq_f_")
+    c_emit(c_test_imm8(R_RDI, 1))
+    c_jcc(133, lef)                        # unequal ints
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    c_jcc(132, lef)                        # nil involved
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(133, lef)
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    c_jcc(132, lef)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    c_jcc(133, lef)                        # lists compare by identity
+    c_emit(c_cmp_mem_imm(R_RSI, 0, 2))
+    c_jcc(133, lef)
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_mem_rr(59, R_RCX, R_RSI, 8))   # cmp rcx, [rsi+8]
+    c_jcc(133, lef)
+    c_emit(c_mem_rr(141, R_R8, R_RDI, 16))
+    c_emit(c_mem_rr(141, R_R9, R_RSI, 16))
+    let lcl = c_new_label("eq_loop_")
+    c_label(lcl)
+    c_emit(c_rr(133, R_RCX, R_RCX))
+    let lct = c_new_label("eq_t_")
+    c_jcc(132, lct)
+    c_emit(c_load_8(R_RAX, R_R8, 0))           # mov al, [r8]
+    c_emit(c_load_8(R_RDX, R_R9, 0))           # mov dl, [r9]
+    c_emit(c_rr(56, R_RAX, R_RDX))         # cmp al, dl
+    c_jcc(133, lef)
+    c_emit(c_rm_imm(0, R_R8, 1))
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_emit(c_dec(R_RCX))
+    c_jmp(lcl)
+    c_label(lct)
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(c_ret())
+    c_label(lef)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
+
+    # rt_strcmp: rdi, rsi = strings -> rax = -1 / 0 / 1
+    c_label("rt_strcmp")
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_mem_rr(139, R_R8, R_RSI, 8))
+    c_emit(c_mem_rr(141, R_R9, R_RDI, 16))
+    c_emit(c_mem_rr(141, R_R10, R_RSI, 16))
+    let lsl = c_new_label("sc_loop_")
+    c_label(lsl)
+    c_emit(c_rr(133, R_RCX, R_RCX))
+    let lae = c_new_label("sc_aend_")
+    c_jcc(132, lae)
+    c_emit(c_rr(133, R_R8, R_R8))
+    let lbe = c_new_label("sc_bend_")
+    c_jcc(132, lbe)
+    c_emit(c_load_8(R_RAX, R_R9, 0))
+    c_emit(c_load_8(R_RDX, R_R10, 0))
+    c_emit(c_rr(56, R_RAX, R_RDX))
+    let lls = c_new_label("sc_less_")
+    c_jcc(130, lls)
+    let lgr = c_new_label("sc_greater_")
+    c_jcc(135, lgr)
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_emit(c_rm_imm(0, R_R10, 1))
+    c_emit(c_dec(R_RCX))
+    c_emit(c_dec(R_R8))
+    c_jmp(lsl)
+    c_label(lae)
+    c_emit(c_rr(133, R_R8, R_R8))
+    let leq = c_new_label("sc_equal_")
+    c_jcc(132, leq)
+    c_jmp(lls)
+    c_label(lbe)
+    c_jmp(lgr)
+    c_label(lls)
+    c_emit(c_mov_imm(R_RAX, -1))
+    c_emit(c_ret())
+    c_label(lgr)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
+    c_label(leq)
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_ret())
+
+    # rt_rel: rdi, rsi = numbers or strings -> rax = -1 / 0 / 1
+    c_label("rt_rel")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lri = c_new_label("rel_int_")
+    c_jcc(133, lri)
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    let lre = c_new_label("rel_err_")
+    c_jcc(132, lre)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(133, lre)
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    c_jcc(132, lre)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    c_jcc(133, lre)
+    c_emit(c_cmp_mem_imm(R_RSI, 0, 2))
+    c_jcc(133, lre)
+    c_jmp("rt_strcmp")
+    c_label(lri)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, lre)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_RCX, R_RSI))
+    c_emit(c_rr(57, R_RAX, R_RCX))         # cmp rax, rcx
+    let lrl2 = c_new_label("rel_less_")
+    c_jcc(140, lrl2)                       # jl
+    let lrg2 = c_new_label("rel_greater_")
+    c_jcc(143, lrg2)                       # jg
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_ret())
+    c_label(lrl2)
+    c_emit(c_mov_imm(R_RAX, -1))
+    c_emit(c_ret())
+    c_label(lrg2)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lre)
+    c_rt_fail("type error: comparison wants two numbers or two strings")
+
+    # rt_lt / rt_le / rt_gt / rt_ge: shared rt_rel result -> encoded bool
+    c_label("rt_lt")
+    c_call("rt_rel")
+    c_emit(c_cmp_al_imm8(0))
+    c_emit(c_setcc(156))                   # setl
+    c_rt_bool_result()
+
+    c_label("rt_le")
+    c_call("rt_rel")
+    c_emit(c_cmp_al_imm8(0))
+    c_emit(c_setcc(158))                   # setle
+    c_rt_bool_result()
+
+    c_label("rt_gt")
+    c_call("rt_rel")
+    c_emit(c_cmp_al_imm8(0))
+    c_emit(c_setcc(159))                   # setg
+    c_rt_bool_result()
+
+    c_label("rt_ge")
+    c_call("rt_rel")
+    c_emit(c_cmp_al_imm8(0))
+    c_emit(c_setcc(157))                   # setge
+    c_rt_bool_result()
+
+    # rt_len: rdi -> encoded length
+    c_label("rt_len")
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let lle = c_new_label("len_err_")
+    c_jcc(132, lle)
+    c_emit(c_test_imm8(R_RDI, 1))
+    c_jcc(133, lle)
+    c_emit(c_mem_rr(139, R_RAX, R_RDI, 8))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lle)
+    c_rt_fail("len() wants a string or a list")
+
+    # rt_index: rdi = string/list, rsi = encoded index -> value
+    c_label("rt_index")
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_R9, R_RSI))         # decoded index
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    let lidx_s = c_new_label("idx_str_")
+    c_jcc(132, lidx_s)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let lidx_e = c_new_label("idx_err_")
+    c_jcc(133, lidx_e)
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_rr(133, R_R9, R_R9))
+    let lidx_o = c_new_label("idx_oob_")
+    c_jcc(136, lidx_o)                     # js
+    c_emit(c_rr(57, R_R9, R_RCX))
+    c_jcc(141, lidx_o)                     # jge
+    c_emit(c_mem_rr(139, R_R8, R_RDI, 24))
+    c_emit(c_load_midx(R_RAX, R_R8, R_R9, 0))
+    c_emit(c_ret())
+    c_label(lidx_s)
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(136, lidx_o)
+    c_emit(c_rr(57, R_R9, R_RCX))
+    c_jcc(141, lidx_o)
+    c_emit(c_rr(137, R_R8, R_RDI))
+    c_emit(c_mov_imm(R_RDI, 32))
+    c_call("rt_alloc")                     # preserves r8, r9
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_store_imm32(R_RAX, 8, 1))
+    c_emit(c_mem_rr(141, R_RCX, R_R8, 16))
+    c_emit(c_load_zx8_midx(R_RDX, R_RCX, R_R9, 0))
+    c_emit(c_store_8(R_RDX, R_RAX, 16))
+    c_emit(c_ret())
+    c_label(lidx_o)
+    c_rt_fail("index out of bounds — the fox ran past the hedge")
+    c_label(lidx_e)
+    c_rt_fail("index wants a string or a list")
+
+    # rt_setindex: rdi = list, rsi = encoded index, rdx = value
+    c_label("rt_setindex")
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let lsi_e = c_new_label("seti_err_")
+    c_jcc(133, lsi_e)
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_R9, R_RSI))
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_rr(133, R_R9, R_R9))
+    let lsi_o = c_new_label("seti_oob_")
+    c_jcc(136, lsi_o)
+    c_emit(c_rr(57, R_R9, R_RCX))
+    c_jcc(141, lsi_o)
+    c_emit(c_mem_rr(139, R_R8, R_RDI, 24))
+    c_emit(c_store_midx(R_RDX, R_R8, R_R9, 0))
+    c_emit(c_ret())
+    c_label(lsi_o)
+    c_rt_fail("index out of bounds — the fox ran past the hedge")
+    c_label(lsi_e)
+    c_rt_fail("only lists can be assigned by index (compiled)")
+
+    # rt_slice: rdi = string/list, rsi/rdx = encoded bounds -> new value
+    c_label("rt_slice")
+    c_emit(c_push(R_R12))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_R9, R_RSI))         # a
+    c_emit(c_sar1(R_RDX))
+    c_emit(c_rr(137, R_R10, R_RDX))        # b
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8)) # len
+    c_emit(c_rr(133, R_R9, R_R9))
+    let lsa = c_new_label("sli_aok_")
+    c_jcc(137, lsa)                        # jns
+    c_emit(c_mov_imm(R_R9, 0))
+    c_label(lsa)
+    c_emit(c_rr(57, R_R10, R_RCX))
+    let lsb = c_new_label("sli_bok_")
+    c_jcc(142, lsb)                        # jle
+    c_emit(c_rr(137, R_R10, R_RCX))
+    c_label(lsb)
+    c_emit(c_rr(137, R_R11, R_R10))
+    c_emit(c_rr(41, R_R11, R_R9))          # count
+    c_emit(c_rr(133, R_R11, R_R11))
+    let lsc = c_new_label("sli_cok_")
+    c_jcc(137, lsc)                        # jg
+    c_emit(c_mov_imm(R_R11, 0))
+    c_label(lsc)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    let lss = c_new_label("sli_str_")
+    c_jcc(132, lss)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let lse = c_new_label("sli_err_")
+    c_jcc(133, lse)
+    # list slice
+    c_emit(c_rr(137, R_R8, R_RDI))
+    c_emit(c_mov_imm(R_RDI, 32))
+    c_call("rt_alloc")                     # struct; preserves r8-r11
+    c_emit(c_rr(137, R_R12, R_RAX))
+    c_emit(c_store_imm32(R_RAX, 0, 3))
+    c_emit(c_mem_rr(137, R_R11, R_RAX, 8))
+    c_emit(c_mem_rr(137, R_R11, R_RAX, 16))
+    c_emit(c_rr(137, R_RDI, R_R11))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                     # items; preserves r8-r12
+    c_emit(c_mem_rr(137, R_RAX, R_R12, 24))
+    c_emit(c_rr(137, R_RDI, R_RAX))        # dst
+    c_emit(c_mem_rr(139, R_RSI, R_R8, 24))
+    c_emit(c_lea_midx(R_RSI, R_RSI, R_R9, 8))
+    c_emit(c_rr(137, R_RCX, R_R11))
+    c_emit(c_cld())
+    c_emit(c_rep_movsq())
+    c_emit(c_rr(137, R_RAX, R_R12))
+    c_emit(c_pop(R_R12))
+    c_emit(c_ret())
+    # string slice
+    c_label(lss)
+    c_emit(c_rr(137, R_R8, R_RDI))
+    c_emit(c_rr(137, R_RDI, R_R11))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R11, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_RSI, R_R8, 16))
+    c_emit(c_lea_midx(R_RSI, R_RSI, R_R9, 1))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_rr(137, R_RCX, R_R11))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(c_pop(R_R12))
+    c_emit(c_ret())
+    c_label(lse)
+    c_pop_fail_r12("slice wants a string or a list")
+
+    # rt_push: rdi = list, rsi = value -> list (grows if needed)
+    c_label("rt_push")
+    c_emit(c_mem_rr(139, R_RAX, R_RDI, 8))
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 16))
+    c_emit(c_rr(57, R_RAX, R_RCX))
+    let lpr = c_new_label("push_room_")
+    c_jcc(140, lpr)                        # jl
+    c_emit(c_rr(137, R_R8, R_RDI))
+    c_emit(c_rr(137, R_R9, R_RSI))
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 16))
+    c_emit(c_shl1(R_RCX))
+    c_emit(c_rm_imm(7, R_RCX, 8))
+    let lpc = c_new_label("push_capok_")
+    c_jcc(141, lpc)                        # jge
+    c_emit(c_mov_imm(R_RCX, 8))
+    c_label(lpc)
+    c_emit(c_mem_rr(137, R_RCX, R_R8, 16)) # new cap
+    c_emit(c_rr(137, R_RDI, R_RCX))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_call("rt_alloc")                     # preserves r8, r9
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_mem_rr(139, R_RCX, R_R8, 8))
+    c_emit(c_mem_rr(139, R_RSI, R_R8, 24))
+    c_emit(c_cld())
+    c_emit(c_rep_movsq())
+    c_emit(c_mem_rr(137, R_RAX, R_R8, 24))
+    c_emit(c_rr(137, R_RDI, R_R8))
+    c_emit(c_rr(137, R_RSI, R_R9))
+    c_label(lpr)
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_mem_rr(139, R_RAX, R_RDI, 24))
+    c_emit(c_store_midx(R_RSI, R_RAX, R_RCX, 0))
+    c_emit(c_rm_imm(0, R_RCX, 1))
+    c_emit(c_mem_rr(137, R_RCX, R_RDI, 8))
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_ret())
+
+    # rt_contains: rdi = list, rsi = value -> encoded bool
+    c_label("rt_contains")
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let lce = c_new_label("cont_err_")
+    c_jcc(133, lce)
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    c_emit(c_mem_rr(139, R_R8, R_RDI, 24))
+    c_emit(c_mov_imm(R_R9, 0))
+    let lcl2 = c_new_label("cont_loop_")
+    c_label(lcl2)
+    c_emit(c_rr(57, R_R9, R_RCX))
+    let lcf = c_new_label("cont_f_")
+    c_jcc(141, lcf)
+    c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))
+    c_emit(c_push(R_RCX))
+    c_emit(c_push(R_R8))
+    c_emit(c_push(R_R9))
+    c_call("rt_eq")
+    c_emit(c_pop(R_R9))
+    c_emit(c_pop(R_R8))
+    c_emit(c_pop(R_RCX))
+    c_emit(c_cmp_al_imm8(3))
+    let lct2 = c_new_label("cont_t_")
+    c_jcc(132, lct2)
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_jmp(lcl2)
+    c_label(lct2)
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(c_ret())
+    c_label(lcf)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lce)
+    c_rt_fail("in wants a list on the right (maps are not compiled yet)")
+
+    # rt_int: rdi = number or string -> encoded int
+    c_label("rt_int")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lii = c_new_label("int_isint_")
+    c_jcc(133, lii)
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let lie = c_new_label("int_err_")
+    c_jcc(132, lie)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    c_jcc(133, lie)
+    c_emit(c_mem_rr(139, R_RSI, R_RDI, 8))  # len
+    c_emit(c_mem_rr(141, R_R9, R_RDI, 16))  # bytes
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    let lib = c_new_label("int_bad_")
+    c_jcc(132, lib)
+    c_emit(c_xor32(8, 8))               # neg flag
+    c_emit(c_load_zx8(R_RDX, R_R9, 0))
+    c_emit(c_cmp8_imm8(R_RDX, 45))
+    let lin = c_new_label("int_neg_")
+    c_jcc(133, lin)                        # jne: no '-' → parse all
+    c_emit(c_mov_imm(R_R8, 1))
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_emit(c_dec(R_RSI))
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    c_jcc(132, lib)
+    c_label(lin)
+    c_emit(c_xor32(0, 0))               # accumulator
+    c_emit(c_mov_imm(R_RCX, 0))
+    let lil = c_new_label("int_loop_")
+    c_label(lil)
+    c_emit(c_rr(57, R_RCX, R_RSI))
+    let lid = c_new_label("int_done_")
+    c_jcc(141, lid)
+    c_emit(c_load_zx8_midx(R_RDX, R_R9, R_RCX, 0))
+    c_emit(c_grp8_imm8(5, R_RDX, 48))       # sub dl, '0'
+    c_emit(c_rr(132, R_RDX, R_RDX))         # test dl, dl
+    c_jcc(130, lib)                         # jb
+    c_emit(c_cmp8_imm8(R_RDX, 9))
+    c_jcc(135, lib)                         # ja
+    c_emit(c_imul_imm(R_RAX, 10))
+    c_emit(c_rr(1, R_RAX, R_RDX))
+    c_emit(c_rm_imm(0, R_RCX, 1))
+    c_jmp(lil)
+    c_label(lid)
+    c_emit(c_rr(133, R_R8, R_R8))
+    let lip = c_new_label("int_pos_")
+    c_jcc(132, lip)
+    c_emit(c_neg(R_RAX))
+    c_label(lip)
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lii)
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_ret())
+    c_label(lib)
+    c_rt_fail("int() cannot parse that — digits with an optional leading '-'")
+    c_label(lie)
+    c_rt_fail("int() wants a number or a string")
+
+    # rt_str: rdi = value -> string (numbers get converted)
+    c_label("rt_str")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lsi = c_new_label("str_int_")
+    c_jcc(133, lsi)
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let lsn = c_new_label("str_nil_")
+    c_jcc(132, lsn)
+    c_emit(c_ret())
+    c_label(lsi)
+    c_emit(c_sar1(R_RDI))                  # decode int before rt_dec
+    c_rt_prologue()
+    c_emit(c_rm_imm(5, 4, 32))
+    c_emit(c_mem_rr(141, R_RSI, R_RBP, -32))
+    c_call("rt_dec")
+    c_emit(c_rr(137, R_R10, R_RAX))         # length
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                      # preserves r10
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_RSI, R_RBP, -32))
+    c_emit(c_rm_imm(0, R_RSI, 21))
+    c_emit(c_rr(41, R_RSI, R_R10))          # rsi = buf + 21 - length
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_rr(137, R_RCX, R_R10))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(c_rm_imm(0, 4, 32))
+    c_rt_epilogue()
+    c_emit(c_ret())
+    c_label(lsn)
+    c_data_ref(R_RDI, "d_nil")
+    c_emit(c_ret())
+
+    # rt_byte: rdi = encoded int -> one-character string
+    c_label("rt_byte")
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_rr(137, R_R10, R_RDI))
+    c_emit(c_mov_imm(R_RDI, 32))
+    c_call("rt_alloc")
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_store_imm32(R_RAX, 8, 1))
+    c_emit(c_store_8(R_R10, R_RAX, 16))
+    c_emit(c_ret())
+
+    # rt_read: rdi = path string -> file contents as a string
+    c_label("rt_read")
+    c_rt_prologue()
+    c_emit(c_push(R_RBX))
+    c_emit(c_mem_rr(141, R_RDI, R_RDI, 16))
+    c_emit(c_xor32(6, 6))
+    c_emit(c_mov_imm(R_RAX, 2))             # open
+    c_emit(elf.syscall())
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lre2 = c_new_label("read_err_")
+    c_jcc(136, lre2)                        # js
+    c_emit(c_rr(137, R_RBX, R_RAX))         # fd
+    c_emit(c_rm_imm(5, 4, 168))
+    c_emit(c_rr(137, R_RSI, 4))             # stat buffer
+    c_emit(c_rr(137, R_RDI, R_RBX))
+    c_emit(c_mov_imm(R_RAX, 5))             # fstat
+    c_emit(elf.syscall())
+    c_emit(c_mem_rr(139, R_R10, R_RBP, -128))  # st_size
+    c_emit(c_rm_imm(0, 4, 168))
+    c_emit(c_rr(137, R_RDI, R_R10))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                      # preserves r10
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_R9, R_RAX, 16))  # write position
+    c_emit(c_push(R_RAX))                   # keep struct ptr across the loop
+    c_emit(c_rr(137, R_R8, R_R10))          # remaining
+    let lrl = c_new_label("read_loop_")
+    c_label(lrl)
+    c_emit(c_rr(133, R_R8, R_R8))
+    let lrd = c_new_label("read_done_")
+    c_jcc(132, lrd)
+    c_emit(c_rr(137, R_RDX, R_R8))
+    c_emit(c_rr(137, R_RSI, R_R9))
+    c_emit(c_rr(137, R_RDI, R_RBX))
+    c_emit(c_xor32(0, 0))
+    c_emit(elf.syscall())
+    c_emit(c_rm_imm(7, R_RAX, 0))
+    c_jcc(142, lrd)                         # jle — EOF or error
+    c_emit(c_rr(1, R_R9, R_RAX))
+    c_emit(c_rr(41, R_R8, R_RAX))
+    c_jmp(lrl)
+    c_label(lrd)
+    c_emit(c_rr(137, R_RDI, R_RBX))
+    c_emit(c_mov_imm(R_RAX, 3))             # close
+    c_emit(elf.syscall())
+    c_emit(c_pop(R_RAX))                    # the string struct
+    c_emit(c_pop(R_RBX))
+    c_rt_epilogue()
+    c_emit(c_ret())
+    c_label(lre2)
+    c_rt_fail("read: cannot open that file")
+
+    # rt_write_file: rdi = path string, rsi = data string -> nil
+    c_label("rt_write_file")
+    c_emit(c_rr(137, R_R10, R_RDI))
+    c_emit(c_rr(137, R_R8, R_RSI))
+    c_emit(c_mem_rr(141, R_RDI, R_R10, 16))
+    c_emit(elf.mov_r32_imm(6, 577))         # O_WRONLY|O_CREAT|O_TRUNC
+    c_emit(elf.mov_r32_imm(2, 420))         # 0644
+    c_emit(c_mov_imm(R_RAX, 2))             # open
+    c_emit(elf.syscall())
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lwe = c_new_label("wf_err_")
+    c_jcc(136, lwe)
+    c_emit(c_rr(137, R_R9, R_RAX))          # fd
+    c_emit(c_rr(137, R_RDI, R_R9))
+    c_emit(c_mem_rr(141, R_RSI, R_R8, 16))
+    c_emit(c_mem_rr(139, R_RDX, R_R8, 8))
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(elf.syscall())
+    c_emit(c_rr(137, R_RDI, R_R9))
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(elf.syscall())
+    c_emit(c_xor32(0, 0))
+    c_emit(c_ret())
+    c_label(lwe)
+    c_rt_fail("write_file: cannot open that file")
+
+    # rt_chmod: rdi = path string, rsi = encoded mode -> nil
+    c_label("rt_chmod")
+    c_emit(c_mem_rr(141, R_RDI, R_RDI, 16))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_mov_imm(R_RAX, 90))
+    c_emit(elf.syscall())
+    c_emit(c_xor32(0, 0))
+    c_emit(c_ret())
+
+    # rt_exit: rdi = encoded exit code
+    c_label("rt_exit")
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_mov_imm(R_RAX, 60))
+    c_emit(elf.syscall())
+}
+
+fn c_rt_bool_result() {
+    c_emit(c_movzx_rax_al())
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
     c_emit(c_ret())
 }
 
@@ -878,10 +2378,59 @@ fn c_compile(src) {
         c_die("no fn main() — compiled programs start there")
     }
     c_reset()
-
-    # entry point comes first: call main, exit with its return value
+    # argc/argv must be read BEFORE the first call pushes a return address
+    c_emit(c_mem_rr(139, R_R12, 4, 0))      # mov r12, [rsp]        (argc)
+    c_emit(c_mem_rr(141, R_RBP, 4, 8))      # lea rbp, [rsp+8]      (argv array)
+    c_call("rt_init")
+    c_emit(c_mov_imm(R_RDI, 32))
+    c_call("rt_alloc")
+    c_emit(c_store_imm32(R_RAX, 0, 3))      # tag: list
+    c_emit(c_mem_rr(137, R_R12, R_RAX, 8))  # len = argc
+    c_emit(c_mem_rr(137, R_R12, R_RAX, 16)) # cap = argc
+    c_emit(c_push(R_RAX))
+    c_emit(c_rr(137, R_RDI, R_R12))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_call("rt_alloc")                      # items
+    c_emit(c_mem_rr(139, R_RCX, 4, 0))      # struct
+    c_emit(c_mem_rr(137, R_RAX, R_RCX, 24))
+    c_emit(c_rr(137, R_R8, R_RAX))          # items pointer
+    c_emit(c_mov_imm(R_R9, 0))              # i = 0
+    let largl = c_new_label("argv_loop_")
+    let largd = c_new_label("argv_done_")
+    let lasl = c_new_label("argv_slen_")
+    let lasd = c_new_label("argv_slend_")
+    c_label(largl)
+    c_emit(c_rr(57, R_R9, R_R12))           # cmp r9, r12
+    c_jcc(141, largd)
+    c_emit(c_load_midx(R_RSI, R_RBP, R_R9, 0))   # argv[i]
+    c_emit(c_mov_imm(R_R10, 0))
+    c_label(lasl)
+    c_emit(c_load_zx8_midx(R_RDX, R_RSI, R_R10, 0))
+    c_emit(c_rr(133, R_RDX, R_RDX))
+    c_jcc(132, lasd)
+    c_emit(c_rm_imm(0, R_R10, 1))
+    c_jmp(lasl)
+    c_label(lasd)
+    c_emit(c_rr(137, R_R11, R_RSI))         # save pointer
+    c_emit(c_rr(137, R_RDI, R_R10))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                      # preserves r10, r11
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))  # length
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_rr(137, R_RSI, R_R11))
+    c_emit(c_rr(137, R_RCX, R_R10))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(c_store_midx(R_RAX, R_R8, R_R9, 0))
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_jmp(largl)
+    c_label(largd)
+    c_emit(c_mem_rr(139, R_R15, 4, 0))      # r15 = args list
+    c_emit(c_rm_imm(0, 4, 8))               # pop the struct
     c_call("fn_main")
     c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_sar1(R_RDI))
     c_emit(c_mov_imm(R_RAX, 60))
     c_emit(elf.syscall())
 
@@ -891,21 +2440,28 @@ fn c_compile(src) {
         c_gen_fn(FNS[name])
     }
     c_patch()
-    return elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(CODE)) + CODE
+    let filler = ""
+    let i = 0
+    while i < DATA_PAD {
+        filler += byte(0)
+        i += 1
+    }
+    return elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(CODE) + DATA_PAD + len(DATA)) + CODE + filler + DATA
 }
 
 # ---------- driver ----------
 
 # guarded so compile.vix can also be imported as a library (c_compile)
-if ends(program, "compile.vix") {
+if slice(program, len(program) - 11, len(program)) == "compile.vix" {
     if len(args) != 2 {
         eprint("usage: vixen compile.vix <in.vix> <out>")
         exit(2)
     }
 
     let src = read(args[0])
+    let toks = c_lex(src)
     let image = c_compile(src)
     write_file(args[1], image)
-    run("chmod +x " + args[1])
+    chmod(args[1], 493)   # 0755
     print("compiled " + args[0] + " -> " + args[1] + " (" + str(len(image)) + " bytes)")
 }

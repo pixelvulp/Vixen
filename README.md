@@ -187,12 +187,14 @@ Vixen's goal is to need no other language — not even C, forever. The path:
    ./program
    ```
 
-   Version 1 compiles the arithmetic core of the language: integers, full
-   arithmetic and comparisons, `and`/`or`/`not`, `if`/`else`, `while`,
-   functions with recursion, `print` and `exit` — its own test suite runs the
-   compiled results. The road ahead is strings, lists and maps, and then the
-   milestone that ends the story: `compile.vix` compiling `vixen.vix`, and
-   Vixen building Vixen.
+   Version 2 compiles the tagged-value core of the language: integers,
+   strings, bools and nil, list literals with `push`/index/`in`, full
+   arithmetic and comparisons, `and`/`or`/`not`, `if`/`else`, `while` and
+   `for x, i in list` with `break`/`continue`, functions with recursion,
+   `print`/`eprint`, `exit`, file I/O (`read`, `write_file`, `chmod`) and
+   the program's own `args` — its own test suite runs the compiled results.
+   The road ahead is maps and dot access, then the milestone that ends the
+   story: `compile.vix` compiling `vixen.vix`, and Vixen building Vixen.
 
 ## Project layout
 
@@ -214,10 +216,11 @@ Vixen is a v0.5 language: small, solid, and complete for scripting work.
 It has string interpolation (`"hi {name}"`), pipes
 (`run("ps") | run("grep fox")`), modules (`import "tools.vix" as tools`),
 and it is self-hosted: the interpreter and the standard library are written
-in Vixen itself — and since 0.5 there is a compiler, `compile.vix`, also in
-Vixen, that turns the arithmetic core of the language into native machine
-code. Roadmap ideas: strings and lists in the compiler, richer module
-metadata, pipeline sugar for lists.
+in Vixen itself — and there is a compiler, `compile.vix`, also in Vixen,
+that turns the tagged-value core of the language (numbers, strings, lists,
+loops, functions, file I/O) into native machine code. Roadmap ideas: maps
+and dot access in the compiler, richer module metadata, pipeline sugar for
+lists.
 
 ## License
 
