@@ -1,0 +1,14 @@
+fn f() {
+  let args = [7, 8]
+  push(args, 9)
+  return args[0] + args[1] + args[2]
+}
+fn main() {
+  print(f())
+  let args = "shadow"
+  print(args)
+  print(len(args))
+  let program = "shadows too"
+  print(program)
+  print(args == "shadow")
+}

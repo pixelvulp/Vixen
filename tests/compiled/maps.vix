@@ -1,0 +1,39 @@
+fn main() {
+  print({a: 1})
+  print({})
+  print({name: "fox", tail: "fluffy"})
+  print({a: 1, b: 2, c: 3})
+  print({1: "one", 2: "two"})
+  print({outer: {inner: [1, 2]}, s: "x"})
+  print([7, {z: 0}, "w"])
+  print({"tab\there": 1, "say \"hi\"": 2})
+  let m = {a: 1}
+  print(m.a)
+  m.b = 5
+  m.a = 10
+  print(m)
+  print(len(m))
+  if "a" in m {
+    print("has-a")
+  }
+  if not ("zz" in m) {
+    print("no-zz")
+  }
+  let k = "b"
+  m[k] = 7
+  print(m[k])
+  m.a += 1
+  print(m.a)
+  m.a -= 2
+  print(m.a)
+  let g = {}
+  g.a = 1
+  g.b = 2
+  g.c = 3
+  g.d = 4
+  g.e = 5
+  g.f = 6
+  print(g)
+  print(len(g))
+  print("done")
+}

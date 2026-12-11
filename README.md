@@ -1,4 +1,4 @@
-# Vixen
+# Vixen 🦊
 
 ```
      /\___/\
@@ -58,7 +58,7 @@ Run it:
 ./vixen examples/hello.vix Foxy     # script arguments land in `args`
 ./vixen --native examples/hello.vix # same script on the built-in fast interpreter
 ./vixen -e 'print(1 + 2)'           # one-liners
-./vixen                             # interactive shell (REPL)
+./vixen                             # interactive shell: code in, commands too
 make test                           # run the test suite on both interpreters
 ```
 
@@ -123,6 +123,10 @@ env("HOME")                  # read the environment
 setenv("EDITOR", "vixen")
 ```
 
+And `./vixen` with no script is a shell itself: type Vixen code, or just
+type a command — `ls -la`, `cd /tmp`, `export FOO=1`, `git status`. See
+"The interactive shell" in `docs/REFERENCE.md`.
+
 And when something goes wrong, Vixen doesn't just complain — it helps:
 
 ```text
@@ -177,7 +181,7 @@ Vixen's goal is to need no other language — not even C, forever. The path:
    the kernel, so scripts, the REPL and the interpreter all inherit it. The
    `$`-primitives are unreachable from scripts: the interpreter filters them
    out of every script's globals, and its lexer refuses `$` outright.
-4. **Self-compilation** 🔨 — the compiler exists: **`compile.vix`**, written in
+4. **Self-compilation** ✅ — the compiler exists: **`compile.vix`**, written in
    pure Vixen, turns Vixen source into a standalone Linux x86-64 executable —
    ELF headers and machine code bytes emitted directly, through the same
    emitter `forge.vix` uses. No assembler, no linker, no other language:
@@ -187,14 +191,23 @@ Vixen's goal is to need no other language — not even C, forever. The path:
    ./program
    ```
 
-   Version 2 compiles the tagged-value core of the language: integers,
-   strings, bools and nil, list literals with `push`/index/`in`, full
-   arithmetic and comparisons, `and`/`or`/`not`, `if`/`else`, `while` and
-   `for x, i in list` with `break`/`continue`, functions with recursion,
-   `print`/`eprint`, `exit`, file I/O (`read`, `write_file`, `chmod`) and
-   the program's own `args` — its own test suite runs the compiled results.
-   The road ahead is maps and dot access, then the milestone that ends the
-   story: `compile.vix` compiling `vixen.vix`, and Vixen building Vixen.
+   It compiles the tagged-value core of the language: integers, strings,
+   bools and nil, list literals with `push`/index/`in`, maps with dot
+   access and `for k in map`, full arithmetic and comparisons,
+   `and`/`or`/`not`, `if`/`else`, `while` and `for x, i in list` with
+   `break`/`continue`, functions with recursion, `print`/`eprint`, `exit`,
+   file I/O (`read`, `write_file`, `chmod`), `import` of other Vixen
+   modules, and the program's own `args` — its own test suite runs the
+   compiled results. And the fox closes the loop: **the compiler compiles
+   itself**.
+
+   ```sh
+   vixen --native compile.vix compile.vix cc1   # build cc1, a compiler built by the compiler
+   ./cc1 program.vix program                    # cc1 compiles programs — no vixen in sight
+   ```
+
+   The last milestone on the road: `compile.vix` compiling `vixen.vix`,
+   and Vixen building Vixen end to end.
 
 ## Project layout
 
@@ -218,9 +231,11 @@ It has string interpolation (`"hi {name}"`), pipes
 and it is self-hosted: the interpreter and the standard library are written
 in Vixen itself — and there is a compiler, `compile.vix`, also in Vixen,
 that turns the tagged-value core of the language (numbers, strings, lists,
-loops, functions, file I/O) into native machine code. Roadmap ideas: maps
-and dot access in the compiler, richer module metadata, pipeline sugar for
-lists.
+maps, dot access, `import`, loops, functions, file I/O) into native machine
+code — and compiles itself: `vixen --native compile.vix compile.vix cc1`
+builds a compiler binary that compiles programs with no vixen in sight.
+Roadmap ideas: `del(m, k)` in the compiler, richer module metadata,
+pipeline sugar for lists.
 
 ## License
 

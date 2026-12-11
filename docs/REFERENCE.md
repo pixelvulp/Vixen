@@ -9,7 +9,7 @@ reference. Everything here is implemented by `vixen.c` with no dependencies.
 cc -O2 -o vixen vixen.c -lm     # build
 vixen script.vix [args...]      # run a script
 vixen -e 'print("hi")'          # run a line of code
-vixen                           # interactive REPL
+vixen                           # interactive shell: code in, commands too
 vixen --version | --help
 ```
 
@@ -24,6 +24,30 @@ A script with a shebang can be made executable:
 #!/usr/bin/env vixen
 print("run me directly")
 ```
+
+## The interactive shell
+
+Run `vixen` with no script and every line is Vixen code — unless it plainly
+wants to be a command:
+
+```vix
+vix> 1 + 2
+= 3
+vix> let r = run("ls")          # full language when you want it
+vix> ls -la /tmp                # a command: runs it, streams its output
+vix> cd /tmp                    # changes this shell's folder (also `cd ~`)
+vix> export NAME=value          # sets it for this shell and its children
+vix> NAME=value                 # the same, bash style
+vix> exit                       # or Ctrl-D; Ctrl-C cancels the line
+```
+
+The line stays Vixen when its first word is code: a keyword, a variable, or
+a call with parentheses — so `print x` is Vixen (and gets the fox hints),
+while `ls -la` is a command. A bare function word runs the command with that
+name (`pwd`, `ls`, `date`), except the core Vixen words (`print`, `len`,
+`globals`, ...), which stay Vixen so typos get hints. Lines with an `=`
+outside a command position are read as Vixen too, and `NAME=value` in the
+bash style sets an environment variable instead.
 
 ## Running on Vixen itself
 
@@ -69,12 +93,34 @@ if` / `else`, `while` and `for x, i in list` with `break` / `continue`,
 compound assignment (`+= -= *= /= %=`), functions with up to six parameters
 and full recursion, `print(...)` / `eprint(...)`, `exit(n)`, file I/O
 (`read`, `write_file`, `chmod`), the program's own arguments as the `args`
-list, and `#` / `//` comments.
+list, and `#` / `//` comments. Maps are first-class in compiled code too:
+literals, dot access, `m[k]` / `m[k] = v`, `in`, compound assignment on
+fields, `for k in map` (iterating keys, like the interpreter) and nested
+maps in `print` repr. `import "path.vix" as name` works as well: the
+imported module's functions are compiled in under mangled names and its
+top-level `let` constants are folded at compile time, so
+`import "elf.vix" as elf` + `elf.elf_headers(...)` produces the same bytes
+as the interpreter.
 
 Small differences from the interpreter, on purpose: `/` always truncates
 (the interpreter promotes to float), booleans print as `1` / `0`, lists
 compare with `==` by identity, and string interpolation `{...}` is not
-compiled yet. Maps and dot access are next on the compiler's roadmap.
+compiled yet. Float literals are refused with a hint instead of silently
+misbehaving. What remains on the roadmap is `del(m, k)`.
+
+### The compiler compiling itself
+
+`compile.vix` is written in the subset it compiles, so it can build its own
+binary — the bootstrap:
+
+```sh
+vixen --native compile.vix compile.vix cc1   # the fast path
+./cc1 program.vix program                    # a compiler built by itself
+```
+
+`vixen compile.vix compile.vix cc1` (the ROM engine) works too — it is the
+same compiler on the same semantics, just slower: a fox interpreting a fox
+interpreting a fox.
 
 ## Values
 

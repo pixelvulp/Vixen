@@ -2732,6 +2732,7 @@ static Value b_run(VM *vm, Value *args, int argc) {
         close(po[0]); close(po[1]);
         close(pe[0]); close(pe[1]);
         signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
         execl("/bin/sh", "sh", "-c", cmd->chars, (char*)NULL);
         _exit(127);
     }
@@ -2821,6 +2822,7 @@ static Value b_exec(VM *vm, Value *args, int argc) {
             fclose(tf);
         }
         signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
         execl("/bin/sh", "sh", "-c", cmd->chars, (char*)NULL);
         _exit(127);
     }
@@ -3078,23 +3080,244 @@ static int balanced(const char *s) {
     return depth <= 0 && !in_str;
 }
 
+/* ---- the shell half of the REPL ---- *
+ * Every line is Vixen code, except when it plainly wants to be a command:
+ * `cd /tmp`, `export FOO=1`, `NAME=value`, bare `exit`/`help`, and anything
+ * whose first word is not Vixen code at all. Words Vixen owns (keywords,
+ * variables, calls with parentheses, core functions) always stay Vixen, so
+ * typos still get the fox hints. */
+
+static volatile sig_atomic_t repl_intr = 0;
+
+static void repl_on_intr(int sig) { (void)sig; repl_intr = 1; }
+
+static const char *REPL_KEYWORDS[] = {
+    "let", "fn", "if", "else", "for", "while", "return", "break", "continue",
+    "in", "not", "and", "or", "true", "false", "nil", "import", NULL
+};
+
+/* Words where `word args...` is almost certainly a Vixen typo, not a command:
+ * keep them on the Vixen path so the hint system can talk. */
+static const char *REPL_CORE[] = {
+    "print", "eprint", "write", "assert", "input", "len", "str", "int",
+    "float", "type", "range", "push", "pop", "repr", "bool", "chr", "ord",
+    "globals", "apply", "env", "run", "exec", NULL
+};
+
+static int repl_in_words(const char *w, const char *words[]) {
+    for (int i = 0; words[i]; i++)
+        if (strcmp(w, words[i]) == 0) return 1;
+    return 0;
+}
+
+/* First word of a command line: [A-Za-z_./] then [A-Za-z0-9_/%~-]*.
+ * Returns its length, or 0 when the line cannot start a command. */
+static int repl_first_word(const char *s, char *out, size_t cap) {
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_' || s[0] == '.' || s[0] == '/'))
+        return 0;
+    size_t n = 0;
+    while (s[n] && (isalnum((unsigned char)s[n]) || strchr("_/%~-", s[n]) ||
+                    (s[n] == '/' && n > 0))) {
+        if (n + 1 < cap) out[n] = s[n];
+        n++;
+    }
+    if (n + 1 >= cap) return 0;
+    out[n] = 0;
+    return (int)n;
+}
+
+static void repl_unquote(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') ||
+                   (s[0] == '\'' && s[n - 1] == '\''))) {
+        s[n - 1] = 0;
+        memmove(s, s + 1, n - 1);
+    }
+}
+
+static int repl_env_name(const char *s, size_t n) {
+    if (n == 0 || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
+    for (size_t i = 1; i < n; i++)
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) return 0;
+    return 1;
+}
+
+static void repl_shell_run(VM *vm, const char *cmd, const char *word) {
+    Value cv = vstr(vm, cmd);
+    Value r = b_run(vm, &cv, 1);
+    Map *m = as_map(r);
+    Value *out = map_find(m, vstr(vm, "out"), 0);
+    Value *err = map_find(m, vstr(vm, "err"), 0);
+    Value *code = map_find(m, vstr(vm, "code"), 0);
+    if (out && out->t == V_STR && as_str(*out)->len > 0)
+        fwrite(as_str(*out)->chars, 1, (size_t)as_str(*out)->len, stdout);
+    fflush(stdout);
+    const char *eb = "";
+    if (err && err->t == V_STR && as_str(*err)->len > 0) {
+        eb = as_str(*err)->chars;
+        fwrite(eb, 1, strlen(eb), stderr);
+    }
+    long long c = (code && code->t == V_INT) ? code->as.i : 0;
+    if (c != 0) {
+        if (c == 127 && strstr(eb, "not found"))
+            fprintf(stderr,
+                    "~^._.^~  the fox sniffed every hole — '%s' is not in $PATH\n",
+                    word);
+        else
+            fprintf(stderr, "[exit %lld]\n", c);
+    }
+}
+
+static void repl_help(void) {
+    fputs(
+        "vixen shell — every line is Vixen; anything that isn't runs as a command.\n"
+        "\n"
+        "  1 + 2                  Vixen: prints  = 3\n"
+        "  let r = run(\"ls\")      capture a command as {code, out, err, ok}\n"
+        "  ls -la /tmp            a command: runs it, streams its output\n"
+        "  cd /tmp                changes this shell's folder\n"
+        "  export NAME=value      sets it for this shell and its children\n"
+        "  NAME=value             the same, bash style\n"
+        "  exit [code]            leave the shell\n"
+        "\n"
+        "Vixen keeps the line when the first word is code: a keyword, a variable,\n"
+        "or a call with parentheses. Ctrl-C cancels the line, Ctrl-D leaves.\n",
+        stdout);
+}
+
+/* Decide what a line wants to be. Returns 0 = hand it to Vixen, 1 = handled,
+ * 2 = leave the shell. Runs inside the REPL's error net, so vix_err unwinds
+ * safely. */
+static int repl_shell_line(VM *vm, const char *cmd) {
+    char word[128];
+    int wl = repl_first_word(cmd, word, sizeof word);
+    if (wl <= 0) return 0;
+    const char *rest = cmd + wl;
+    while (*rest == ' ' || *rest == '\t') rest++;
+
+    if (strcmp(word, "exit") == 0 || strcmp(word, "quit") == 0) {
+        if (!*rest) return 2;
+        for (const char *p = rest; *p; p++)
+            if (!isdigit((unsigned char)*p) && *p != ' ' && *p != '\t') return 0;
+        Value a = v_int(strtoll(rest, NULL, 10));
+        b_exit(vm, &a, 1);
+        return 1;
+    }
+    if (strcmp(word, "help") == 0 && !*rest) {
+        repl_help();
+        return 1;
+    }
+    if (strcmp(word, "cd") == 0) {
+        if (!*rest) {
+            const char *home = getenv("HOME");
+            if (!home || !*home)
+                vix_err(vm, vm->line, "cd: no argument and $HOME is not set");
+            Value a = vstr(vm, home);
+            b_cd(vm, &a, 1);
+        } else {
+            char path[4096];
+            snprintf(path, sizeof path, "%s", rest);
+            repl_unquote(path);
+            if (strcmp(path, "~") == 0) {
+                const char *home = getenv("HOME");
+                if (!home || !*home)
+                    vix_err(vm, vm->line, "cd: $HOME is not set");
+                snprintf(path, sizeof path, "%s", home);
+            } else if (strncmp(path, "~/", 2) == 0) {
+                const char *home = getenv("HOME");
+                if (home && *home) {
+                    size_t hl = strlen(home), tl = strlen(path + 2);
+                    if (hl + tl + 1 >= sizeof path)
+                        vix_err(vm, vm->line, "cd: path too long");
+                    memmove(path + hl + 1, path + 2, tl + 1);
+                    memcpy(path, home, hl);
+                    path[hl] = '/';
+                }
+            }
+            Value a = vstr(vm, path);
+            b_cd(vm, &a, 1);
+        }
+        return 1;
+    }
+    if (strcmp(word, "export") == 0 && *rest) {
+        const char *eq = strchr(rest, '=');
+        if (!eq || eq == rest || !repl_env_name(rest, (size_t)(eq - rest)))
+            vix_err(vm, vm->line, "export wants NAME=value");
+        char name[256], val[3584];
+        snprintf(name, sizeof name, "%.*s", (int)(eq - rest), rest);
+        snprintf(val, sizeof val, "%s", eq + 1);
+        repl_unquote(val);
+        Value a[2] = {vstr(vm, name), vstr(vm, val)};
+        b_setenv(vm, a, 2);
+        return 1;
+    }
+    if (repl_env_name(word, (size_t)wl) && cmd[wl] == '=' &&
+        cmd[wl + 1] && cmd[wl + 1] != '=') {
+        char val[3584];
+        snprintf(val, sizeof val, "%s", cmd + wl + 1);
+        repl_unquote(val);
+        Value a[2] = {vstr(vm, word), vstr(vm, val)};
+        b_setenv(vm, a, 2);
+        return 1;
+    }
+    if (repl_in_words(word, REPL_KEYWORDS)) return 0;
+    Value *gv = env_find(vm->globals, word);
+    if (!*rest) {
+        if (!gv) {
+            repl_shell_run(vm, cmd, word);
+            return 1;
+        }
+        if ((gv->t == V_BOUND || gv->t == V_FN) &&
+            !repl_in_words(word, REPL_CORE)) {
+            repl_shell_run(vm, cmd, word);
+            return 1;
+        }
+        return 0;
+    }
+    if (strchr(cmd, '=')) return 0;
+    if (gv) {
+        if ((gv->t == V_BOUND || gv->t == V_FN) && !strchr(cmd, '(') &&
+            !repl_in_words(word, REPL_CORE)) {
+            repl_shell_run(vm, cmd, word);
+            return 1;
+        }
+        return 0;
+    }
+    if (strchr(cmd, '(')) return 0;
+    repl_shell_run(vm, cmd, word);
+    return 1;
+}
+
 static void repl(VM *vm) {
     vm->file = "<repl>";
-    printf("Vixen %s — a friendly fox of a language. Ctrl-D to leave.\n", VIX_VERSION);
+    printf("Vixen %s — a scripting language that doubles as a shell.\n", VIX_VERSION);
+    printf("Type code, or just a command. `help` for the tour, Ctrl-D to leave.\n");
+    signal(SIGINT, repl_on_intr);
     static char *line = NULL;
     static size_t cap = 0;
     static SB buf;
     memset(&buf, 0, sizeof buf);
     for (;;) {
-        printf(buf.n ? "... " : ">> ");
+        printf(buf.n ? "... " : "vix> ");
         fflush(stdout);
         ssize_t k = getline(&line, &cap, stdin);
         if (k < 0) {
+            if (repl_intr) {
+                repl_intr = 0;
+                clearerr(stdin);
+                buf.n = 0;
+                if (buf.b) buf.b[0] = 0;
+                printf("\n");
+                continue;
+            }
             printf("\n");
             break;
         }
+        repl_intr = 0;
         sb_addn(&buf, line, (size_t)k);
         while (buf.n > 0 && (buf.b[buf.n - 1] == '\n' || buf.b[buf.n - 1] == '\r')) buf.n--;
+        if (buf.b) buf.b[buf.n] = 0;
         if (buf.n > 0 && buf.b[buf.n - 1] == '\\') {
             buf.n--;
             continue;
@@ -3117,6 +3340,18 @@ static void repl(VM *vm) {
         }
         vm->jb_ok = 1;
         vm->file = "<repl>";
+        vm->line = 1;
+        int sh = repl_shell_line(vm, buf.b);
+        if (sh == 2) {
+            buf.n = 0;
+            if (buf.b) buf.b[0] = 0;
+            break;
+        }
+        if (sh == 1) {
+            buf.n = 0;
+            if (buf.b) buf.b[0] = 0;
+            continue;
+        }
         Node *prog = parse_program(vm, buf.b);
         if (prog->nkids == 1 && K(prog, 0)->kind == N_EXPRSTMT &&
             K(prog, 0)->kids[0]->kind != N_ASSIGN) {
@@ -3172,7 +3407,7 @@ static void usage(FILE *out, int friendly) {
         "  vixen <script.vix> [args...]     run a script (on vixen.vix, the interpreter written in Vixen)\n"
         "  vixen --native <script.vix>      run it on the built-in fast interpreter\n"
         "  vixen -e '<code>'                run a line of code\n"
-        "  vixen                            start the interactive shell\n"
+        "  vixen                            start the interactive shell: code in, commands too\n"
         "\n"
         "options:\n"
         "  -h, --help    show this help\n"
