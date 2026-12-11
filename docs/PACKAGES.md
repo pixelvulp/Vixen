@@ -89,9 +89,13 @@ exact import line for it.
 `fox_modules/` module it reaches, transitively — then compiles it with
 `compile.vix` (or a `cc1` binary if you have one: `pkg` prefers the
 bootstrapped compiler). A compiled program is one static binary, so the
-cache is per-program: the key is a hash of the graph's file list and each
-file's content, kept in `fox_cache/`. Change any file in the graph and the
-next build recompiles; change nothing and the next build is a copy.
+cache is per-program: the key is a hash of the graph's file list, each
+file's content, and the compiler's own sources (`compile.vix`, `elf.vix`,
+`vixen.vix`, `stdlib.vix`) — so upgrading the toolchain rebuilds instead of
+serving stale binaries. Hashing uses POSIX `cksum` (CRC32 plus the exact
+byte length), which handles text and binaries alike. Change any file in the
+graph or in the compiler and the next build recompiles; change nothing and
+the next build is a copy.
 
 Compiled programs support the tagged-value core of the language — see
 [REFERENCE.md](REFERENCE.md) for the exact subset (fixed arena, no floats,

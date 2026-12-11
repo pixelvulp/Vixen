@@ -56,7 +56,8 @@ src += "# import \"also-nope.vix\" as n\n"
 src += "let s = \"import \\\"fake.vix\\\"\"\n"
 src += "let notimport = \"also fake\"\n"
 src += "import   \"beta.vix\" as b\n"
-assert(pkg.scan_imports(src) == ["alpha.vix", "beta.vix"], "scan: finds imports, skips strings and comments")
+src += "let x = import(\"gamma.vix\")\n"
+assert(pkg.scan_imports(src) == ["alpha.vix", "beta.vix"], "scan: finds imports, skips strings, comments and calls")
 
 # ---------- sources and refs ----------
 
@@ -79,12 +80,18 @@ assert(g.order == [
     TMP + "/main.vix",
 ], "graph: imports come first")
 
-let key_before = pkg.graph_key(g.order)
-assert(key_before == pkg.graph_key(g.order), "cache key: stable")
+let key_before = pkg.graph_key(g.order, [])
+assert(key_before == pkg.graph_key(g.order, []), "cache key: stable")
 write_tmp("d.vix", "let leaf = 2\n")
-assert(pkg.graph_key(g.order) != key_before, "cache key: changes when a file changes")
+assert(pkg.graph_key(g.order, []) != key_before, "cache key: changes when a file changes")
 write_tmp("d.vix", "let leaf = 1\n")
-assert(pkg.graph_key(g.order) == key_before, "cache key: back again")
+assert(pkg.graph_key(g.order, []) == key_before, "cache key: back again")
+
+# the compiler is part of the identity: changing it must invalidate the cache
+write_tmp("engine", "compiler v1\n")
+let key_engine = pkg.graph_key(g.order, [TMP + "/engine"])
+write_tmp("engine", "compiler v2\n")
+assert(pkg.graph_key(g.order, [TMP + "/engine"]) != key_engine, "cache key: changes when the engine changes")
 
 # circular imports are caught with the full cycle in the message
 write_tmp("x.vix", "import \"y.vix\" as y\n")
@@ -119,6 +126,47 @@ if is_file("./vixen") {
 
     let bc = run("cd " + TMP + "/proj && ../../../vixen ../../../pkg.vix cache")
     assert(bc.ok and bc.out.find("cleared") >= 0, "cache: clears")
+
+    let b4 = run("cd " + TMP + "/proj && ../../../vixen ../../../pkg.vix build main.vix -o main")
+    assert(b4.ok and b4.out.find("compiled") >= 0, "build: cleared cache rebuilds")
+
+    let bo = run("cd " + TMP + "/proj && ../../../vixen ../../../pkg.vix build main.vix -o")
+    assert(not bo.ok, "build: -o without a value fails")
+}
+
+# ---------- remove keeps the other pins exactly where they were ----------
+
+if is_file("./vixen") {
+    pkg.mkdir_p(TMP + "/rem/repoa")
+    pkg.mkdir_p(TMP + "/rem/repob")
+    pkg.mkdir_p(TMP + "/rem/app")
+    write_tmp("rem/repoa/fox.json", "{\"name\":\"repoa\",\"deps\":{}}\n")
+    write_tmp("rem/repoa/lib.vix", "let av = 1\n")
+    write_tmp("rem/repob/fox.json", "{\"name\":\"repob\",\"deps\":{}}\n")
+    write_tmp("rem/repob/lib.vix", "let bv = 2\n")
+    for d in ["repoa", "repob"] {
+        let dir = TMP + "/rem/" + d
+        assert(run("git init -q " + dir).ok, "remove test: git init")
+        assert(run("git -C " + dir + " add -A").ok, "remove test: git add")
+        assert(run("git -C " + dir + " -c user.email=f@ox -c user.name=fox commit -qm init").ok,
+            "remove test: git commit")
+    }
+    let appcmd = "cd " + TMP + "/rem/app && ../../../../vixen ../../../../pkg.vix"
+    assert(run(appcmd + " init app").ok, "remove test: init")
+    assert(run(appcmd + " add ../repoa as a").ok, "remove test: add a")
+    assert(run(appcmd + " add ../repob as b").ok, "remove test: add b")
+    let locked = pkg.json_parse(read(TMP + "/rem/app/fox.lock"))
+    let pin = locked.revs.a
+
+    assert(run("git -C " + TMP + "/rem/repoa add -A").ok, "remove test: stage a change")
+    assert(run("git -C " + TMP + "/rem/repoa -c user.email=f@ox -c user.name=fox commit -qm more --allow-empty").ok,
+        "remove test: commit a change upstream")
+
+    let rr = run(appcmd + " remove b")
+    assert(rr.ok, "remove: runs")
+    let after = pkg.json_parse(read(TMP + "/rem/app/fox.lock"))
+    assert(not has(after.revs, "b"), "remove: drops the removed package")
+    assert(has(after.revs, "a") and after.revs.a == pin, "remove: leaves the other pin untouched")
 }
 
 pkg.rm_rf(TMP)

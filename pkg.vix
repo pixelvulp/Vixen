@@ -303,7 +303,13 @@ fn load_lock() {
 }
 
 fn save_lock(l) {
-    write_file(LOCK, json_dump_pretty(l, "") + "\n")
+    let sorted = {revs: {}}
+    let names = keys(l.revs)
+    names.sort()
+    for n in names {
+        sorted.revs[n] = l.revs[n]
+    }
+    write_file(LOCK, json_dump_pretty(sorted, "") + "\n")
 }
 
 # ---------- fetching: git is the network ----------
@@ -437,7 +443,9 @@ fn scan_imports(src) {
         if find(IDENT_CHARS, ch) >= 0 {
             word += ch
         } else {
-            if len(word) > 0 { last = word }
+            if len(word) > 0 {
+                if ch == "(" { last = "" } else { last = word }
+            }
             word = ""
         }
         i += 1
@@ -457,7 +465,7 @@ fn resolve_import(importer, path) {
     }
     if exists(path) { return path }
     let hint = ""
-    if path.starts(MODDIR + "/") {
+    if path.starts(MODDIR + "/") or is_dir(MODDIR) {
         hint = " — fetch the packages first: vixen pkg.vix install"
     }
     fail("import cannot find '" + path + "' (from " + importer + ")" + hint)
@@ -501,38 +509,82 @@ fn graph_of(entry) {
 
 # ---------- the build cache ----------
 
+# A file's hash over its raw bytes. cksum (POSIX, in coreutils) is CRC32 plus
+# the exact byte length — byte-faithful for text and binaries alike, and far
+# stronger than anything a pure-Vixen loop can afford: the interpreted VM
+# retains memory on every string-keyed map lookup, so per-byte hashing dies
+# on files the size of compile.vix.
 fn content_hash(path) {
-    let src = read(path)
-    let h = 5381
-    for ch in src {
-        h = (h * 33 + ord(ch)) % 2147483647
-    }
-    return str(len(src)) + ":" + str(h)
+    let r = run("cksum '" + path + "'")
+    if not r.ok { fail("cannot hash " + path + ": " + r.err) }
+    let parts = split(r.out.trim(), " ")
+    return parts[1] + ":" + parts[0]
 }
 
-fn graph_key(order) {
+fn graph_key(order, engine_files) {
     let acc = ""
     for p in order {
         acc += p + " " + content_hash(p) + "\n"
     }
-    let h = 5381
-    for ch in acc {
-        h = (h * 33 + ord(ch)) % 2147483647
+    for p in engine_files {
+        acc += "engine " + p + " " + content_hash(p) + "\n"
     }
-    return str(h)
+    let h1 = 5381
+    let h2 = 5381
+    for ch in acc {
+        h1 = (h1 * 33 + ord(ch)) % 9007199254740881
+        h2 = (h2 * 131 + ord(ch)) % 9007199254740881
+    }
+    return str(h1) + ":" + str(h2)
+}
+
+# The cache key must cover the compiler too, or a toolchain upgrade serves
+# stale binaries. The identity is the compiler's sources — compile.vix, the
+# shared elf.vix emitter, and (for the interpreted engine) the ROM it runs
+# on — not the engine binaries, which are byte-identical for identical
+# sources anyway and cannot be read as text.
+fn engine_files_for(home) {
+    let files = []
+    if is_file("compile.vix") {
+        push(files, "compile.vix")
+    } else if home != "" and is_file(home + "/compile.vix") {
+        push(files, home + "/compile.vix")
+    }
+    if is_file("elf.vix") {
+        push(files, "elf.vix")
+    } else if home != "" and is_file(home + "/elf.vix") {
+        push(files, home + "/elf.vix")
+    }
+    if is_file("vixen.vix") {
+        push(files, "vixen.vix")
+    } else if home != "" and is_file(home + "/vixen.vix") {
+        push(files, home + "/vixen.vix")
+    }
+    if is_file("stdlib.vix") {
+        push(files, "stdlib.vix")
+    } else if home != "" and is_file(home + "/stdlib.vix") {
+        push(files, home + "/stdlib.vix")
+    }
+    return files
 }
 
 fn pick_engine() {
     let home = dirname(program)
-    if is_file("cc1") { return "./cc1" }
-    if home != "" and is_file(home + "/cc1") { return home + "/cc1" }
-    if is_file("vixen") and is_file("compile.vix") { return "./vixen compile.vix" }
-    if home != "" and is_file(home + "/vixen") and is_file(home + "/compile.vix") {
-        return home + "/vixen " + home + "/compile.vix"
+    if is_file("cc1") { return {cmd: "./cc1", files: engine_files_for("")} }
+    if home != "" and is_file(home + "/cc1") {
+        return {cmd: home + "/cc1", files: engine_files_for(home)}
     }
-    if run("command -v vixen").ok { return "vixen compile.vix" }
+    if is_file("vixen") and is_file("compile.vix") {
+        return {cmd: "./vixen compile.vix", files: engine_files_for("")}
+    }
+    if home != "" and is_file(home + "/vixen") and is_file(home + "/compile.vix") {
+        return {cmd: home + "/vixen " + home + "/compile.vix", files: engine_files_for(home)}
+    }
+    if run("command -v vixen").ok {
+        return {cmd: "vixen compile.vix", files: engine_files_for("")}
+    }
     fail("no engine found — build needs cc1, a vixen next to pkg.vix, or vixen on PATH")
-    return "vixen compile.vix"
+    return {cmd: "vixen compile.vix", files: []}
 }
 
 fn cmd_build(rest) {
@@ -540,7 +592,10 @@ fn cmd_build(rest) {
     let out = nil
     let i = 0
     while i < len(rest) {
-        if rest[i] == "-o" and i + 1 < len(rest) {
+        if rest[i] == "-o" {
+            if i + 1 >= len(rest) {
+                fail("build: -o needs a value: vixen pkg.vix build main.vix -o out")
+            }
             out = rest[i + 1]
             i += 2
         } else {
@@ -553,7 +608,8 @@ fn cmd_build(rest) {
     }
     if out == nil { out = stem_of(script) }
     let g = graph_of(script)
-    let key = graph_key(g.order)
+    let engine = pick_engine()
+    let key = graph_key(g.order, engine.files)
     let cache_path = CACHEDIR + "/" + key
     if is_file(cache_path) {
         copy(cache_path, out)
@@ -562,9 +618,9 @@ fn cmd_build(rest) {
         print("pkg: " + out + " is fresh (" + str(nfiles) + " files, cache hit " + key + ")")
         return
     }
-    let engine = pick_engine()
+    let engine_cmd = engine.cmd
+    let cmd = engine_cmd + " " + script + " " + cache_path
     mkdir_p(CACHEDIR)
-    let cmd = engine + " " + script + " " + cache_path
     let r = run(cmd)
     if not r.ok {
         if r.out != "" { eprint(r.out.trim()) }
@@ -580,17 +636,13 @@ fn cmd_build(rest) {
 # ---------- commands ----------
 
 fn ensure_gitignore() {
+    let txt = read_or_empty(".gitignore")
     let extra = ""
-    if find(read_or_empty(".gitignore"), MODDIR) < 0 { extra += MODDIR + "\n" }
-    if find(read_or_empty(".gitignore"), CACHEDIR) < 0 { extra += CACHEDIR + "\n" }
+    if find(txt, MODDIR) < 0 { extra += MODDIR + "\n" }
+    if find(txt, CACHEDIR) < 0 { extra += CACHEDIR + "\n" }
     if extra == "" { return }
-    if is_file(".gitignore") {
-        let txt = read(".gitignore")
-        if len(txt) > 0 and txt[-1] != "\n" { extra = "\n" + extra }
-        append_file(".gitignore", extra)
-    } else {
-        write_file(".gitignore", extra)
-    }
+    if len(txt) > 0 and txt[-1] != "\n" { extra = "\n" + extra }
+    append_file(".gitignore", extra)
 }
 
 fn read_or_empty(path) {
@@ -716,7 +768,9 @@ fn cmd_list(rest) {
         print("no dependencies — add one: vixen pkg.vix add owner/repo")
         return
     }
-    for alias in keys(m.deps) {
+    let names = keys(m.deps)
+    names.sort()
+    for alias in names {
         let spec = m.deps[alias]
         let rev = "-"
         if has(lock.revs, alias) { rev = slice(lock.revs[alias], 0, 7) }
@@ -725,6 +779,19 @@ fn cmd_list(rest) {
         let refpart = ""
         if has(spec, "ref") and spec.ref != nil { refpart = "@" + spec.ref }
         print("  " + alias + "  " + spec.source + refpart + "  " + rev + "  " + state)
+    }
+}
+
+fn _collect_deps(deps, keep, visited) {
+    for alias in keys(deps) {
+        if alias in visited { continue }
+        push(visited, alias)
+        keep[alias] = true
+        let pmfile = MODDIR + "/" + alias + "/" + MANIFEST
+        if is_file(pmfile) {
+            let pm = json_parse(read(pmfile))
+            if has(pm, "deps") { _collect_deps(pm.deps, keep, visited) }
+        }
     }
 }
 
@@ -737,9 +804,14 @@ fn cmd_remove(rest) {
     del(m.deps, alias)
     save_manifest(m)
     if is_dir(MODDIR + "/" + alias) { rm_rf(MODDIR + "/" + alias) }
-    let lock = {revs: {}}
+    let keep = {}
     let visited = []
-    if len(keys(m.deps)) > 0 { ensure_deps(m.deps, lock, visited) }
+    _collect_deps(m.deps, keep, visited)
+    let old = load_lock()
+    let lock = {revs: {}}
+    for name in keys(old.revs) {
+        if name in keep { lock.revs[name] = old.revs[name] }
+    }
     save_lock(lock)
     print("pkg: removed " + alias)
 }
