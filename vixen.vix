@@ -14,6 +14,23 @@
 # Snapshot the runtime's primitives before this file defines anything.
 let HOST_GLOBALS = globals()
 
+# Are we the compiled fox? The ROM kernel divides 1 by 2 into 0.5; the
+# compiled kernel hunts in whole numbers, so there 1 / 2 is 0.
+let IS_NATIVE = 1 / 2 == 0
+
+# The kernel surface scripts may call. Under the ROM engine these arrive as
+# real host functions through HOST_GLOBALS. In the compiled fox each name is
+# seeded as a marker and host_call() dispatches it — the compiled kernel
+# carries a subset natively, pure Vixen weaves the rest, and the handful of
+# primitives that exist only in the ROM kernel die with a hint.
+let KERNEL_NAMES = ["print", "write", "eprint", "ewrite", "min", "max",
+    "range", "push", "pop", "trim", "slice", "run", "exec", "env", "input",
+    "assert", "exit", "len", "type", "str", "repr", "int", "float", "chr",
+    "ord", "byte", "sqrt", "pow", "insert", "del", "read", "write_file",
+    "append_file", "exists", "is_file", "is_dir", "ls", "mkdir", "chmod",
+    "rm", "move", "copy", "cd", "pwd", "setenv", "sleep", "time", "date",
+    "rand", "apply", "globals", "floor"]
+
 let VERSION = "0.5.0-vix"
 
 # ---------- state ----------
@@ -1040,6 +1057,7 @@ fn parse_primary(p) {
 fn truthy(v) {
     if v == nil { return false }
     if type(v) == "bool" { return v }
+    if IS_NATIVE and v == false { return false }
     return true
 }
 
@@ -1096,7 +1114,7 @@ fn value_eq(a, b, depth) {
     let ta = type(a)
     let tb = type(b)
     if ta == "int" and tb == "int" { return a == b }
-    if is_num(a) and is_num(b) { return a + 0.0 == b + 0.0 }
+    if is_num(a) and is_num(b) { return a == b }
     if ta != tb { return false }
     if ta == "nil" { return true }
     if ta == "list" {
@@ -1233,11 +1251,12 @@ fn call_value(callee, args, line) {
         die("nil is not callable — maybe the function forgot its return")
     }
     if type(callee) == "map" {
+        if "is_host" in callee { return host_call(callee.name, args) }
         if "is_closure" in callee { return call_closure(callee, args, line) }
         if "is_method" in callee {
             let all = [callee.self]
             for a in args { push(all, a) }
-            return apply(callee.f, all)
+            return call_value(callee.f, all, line)
         }
     }
     if is_num(callee) {
@@ -1275,7 +1294,7 @@ fn eval_pipe(a, right, env) {
             if not (type(f) == "map" and "is_closure" in f) {
                 if nm == "run" or nm == "exec" {
                     push(args, pipe_text(a, right[1]))
-                    return apply(f, args)
+                    return call_value(f, args, right[1])
                 }
             }
             let all = [a]
@@ -1395,7 +1414,7 @@ fn eval_node(n, env) {
         if to == "map" {
             if idx in obj { return obj[idx] }
             CUR_LINE = n[1]
-            die("map has no key " + repr(idx))
+            die("map has no key " + v_repr(idx))
         }
         CUR_LINE = n[1]
         die("cannot index a " + to)
@@ -1762,6 +1781,196 @@ fn exec_import(n, env) {
     return "ok"
 }
 
+# ---------- the compiled kernel's builtin surface ----------
+# Under the ROM engine the script env holds real host functions and this
+# dispatcher never fires. In the compiled fox, kernel names are markers and
+# every call funnels through here: what the compiled kernel carries natively
+# is called directly, what pure Vixen can weave is woven, and the handful of
+# primitives that exist only in the ROM kernel die with a hint.
+
+fn v_repr_str(s) {
+    let out = "\""
+    let i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == "\n" { out += "\\n" }
+        else if c == "\t" { out += "\\t" }
+        else if c == "\r" { out += "\\r" }
+        else if c == "\"" { out += "\\\"" }
+        else if c == "\\" { out += "\\\\" }
+        else { out += c }
+        i += 1
+    }
+    return out + "\""
+}
+
+fn v_repr_inner(v, depth) {
+    if depth > 50 { return "..." }
+    let t = type(v)
+    if t == "nil" { return "nil" }
+    if t == "int" { return str(v) }
+    if t == "str" { return v_repr_str(v) }
+    if t == "float" { return repr(v) }
+    if t == "list" {
+        let out = "["
+        for x, i in v {
+            if i > 0 { out += ", " }
+            out += v_repr_inner(x, depth + 1)
+        }
+        return out + "]"
+    }
+    if t == "map" {
+        let out = "{"
+        for k, val in v {
+            if out != "{" { out += ", " }
+            out += v_repr_inner(k, depth + 1)
+            out += ": "
+            out += v_repr_inner(val, depth + 1)
+        }
+        return out + "}"
+    }
+    if t == "fn" { return "<fn>" }
+    return str(v)
+}
+
+fn v_repr(v) {
+    return v_repr_inner(v, 0)
+}
+
+fn v_min(args) {
+    let items = args
+    if len(args) == 1 and type(args[0]) == "list" { items = args[0] }
+    if len(items) == 0 { die("min() of empty list") }
+    let best = items[0]
+    for x in items {
+        if x < best { best = x }
+    }
+    return best
+}
+
+fn v_max(args) {
+    let items = args
+    if len(args) == 1 and type(args[0]) == "list" { items = args[0] }
+    if len(items) == 0 { die("max() of empty list") }
+    let best = items[0]
+    for x in items {
+        if x > best { best = x }
+    }
+    return best
+}
+
+fn v_range(args) {
+    let n = len(args)
+    if n < 1 or n > 3 {
+        die("range() expects 1 to 3 arguments, got " + str(n))
+    }
+    let a = 0
+    let b = 0
+    let step = 1
+    if n == 1 {
+        b = args[0]
+    } else {
+        a = args[0]
+        b = args[1]
+        if n == 3 { step = args[2] }
+    }
+    if step == 0 { die("range() step cannot be 0") }
+    let out = []
+    if step > 0 {
+        let i = a
+        while i < b {
+            push(out, i)
+            i += step
+        }
+    } else {
+        let i = a
+        while i > b {
+            push(out, i)
+            i += step
+        }
+    }
+    return out
+}
+
+fn v_trim(args) {
+    let s = args[0]
+    let cs = " \t\n\v\f\r"
+    if len(args) == 2 { cs = args[1] }
+    let a = 0
+    let b = len(s)
+    while a < b and s[a] in cs { a += 1 }
+    while b > a and s[b - 1] in cs { b -= 1 }
+    return slice(s, a, b)
+}
+
+fn v_assert(args) {
+    if not truthy(args[0]) {
+        if len(args) == 2 {
+            die("assertion failed: " + str(args[1]))
+        }
+        die("assertion failed")
+    }
+    return nil
+}
+
+fn host_call(name, args) {
+    if name == "print" {
+        for a, i in args {
+            if i > 0 { write(" ") }
+            write(a)
+        }
+        write("\n")
+        return nil
+    }
+    if name == "eprint" {
+        for a, i in args {
+            if i > 0 { ewrite(" ") }
+            ewrite(a)
+        }
+        ewrite("\n")
+        return nil
+    }
+    if name == "write" or name == "ewrite" {
+        for a in args {
+            if name == "write" { write(a) } else { ewrite(a) }
+        }
+        return nil
+    }
+    if name == "len" { return len(args[0]) }
+    if name == "type" { return type(args[0]) }
+    if name == "str" { return str(args[0]) }
+    if name == "int" { return int(args[0]) }
+    if name == "slice" { return slice(args[0], args[1], args[2]) }
+    if name == "push" { return push(args[0], args[1]) }
+    if name == "pop" { return pop(args[0]) }
+    if name == "byte" { return byte(args[0]) }
+    if name == "chr" { return chr(args[0]) }
+    if name == "ord" { return ord(args[0]) }
+    if name == "read" { return read(args[0]) }
+    if name == "write_file" { return write_file(args[0], args[1]) }
+    if name == "append_file" { return append_file(args[0], args[1]) }
+    if name == "chmod" { return chmod(args[0], args[1]) }
+    if name == "exists" { return exists(args[0]) }
+    if name == "is_file" { return is_file(args[0]) }
+    if name == "is_dir" { return is_dir(args[0]) }
+    if name == "pwd" { return pwd() }
+    if name == "exit" {
+        exit(args[0])
+        return nil
+    }
+    if name == "repr" { return v_repr(args[0]) }
+    if name == "apply" { return call_value(args[0], args[1], 0) }
+    if name == "globals" { return script_globals() }
+    if name == "min" { return v_min(args) }
+    if name == "max" { return v_max(args) }
+    if name == "range" { return v_range(args) }
+    if name == "trim" { return v_trim(args) }
+    if name == "assert" { return v_assert(args) }
+    if name == "floor" { return floor(args[0]) }
+    die("'" + name + "()' is not in the compiled kernel yet — the ROM fox still guards it")
+    return nil
+}
+
 # ---------- driver ----------
 
 fn script_globals() {
@@ -1796,18 +2005,26 @@ fn run_source(src, path, script_args) {
         die("syntax error: " + p.err)
     }
     let genv = env_new(nil)
-    for k, v in HOST_GLOBALS {
-        if k == "args" or k == "program" { continue }
-        # '$'-names are the kernel's primitives — the library wraps them, and
-        # scripts never get them, not even through globals().
-        if slice(k, 0, 1) == "$" { continue }
-        if k in INTERNAL_NAMES { continue }
-        genv.vars[k] = v
+    for nm in KERNEL_NAMES {
+        genv.vars[nm] = {is_host: true, name: nm}
+    }
+    if not IS_NATIVE {
+        # The ROM engine also carries stdlib wrappers and its own builtins;
+        # hand the script the real host functions where they exist.
+        for k, v in HOST_GLOBALS {
+            if k == "args" or k == "program" { continue }
+            # globals() and apply() stay markers in both worlds: host_call
+            # routes them to the script's own env, which is what scripts mean.
+            if k == "globals" or k == "apply" { continue }
+            # '$'-names are the kernel's primitives — the library wraps them, and
+            # scripts never get them, not even through globals().
+            if slice(k, 0, 1) == "$" { continue }
+            if k in INTERNAL_NAMES { continue }
+            genv.vars[k] = v
+        }
     }
     genv.vars["args"] = script_args
     genv.vars["program"] = path
-    genv.vars["globals"] = script_globals
-    genv.vars["apply"] = script_apply
     GENV = genv
     for s in prog[2] {
         let st = exec_node(s, genv)
@@ -1822,7 +2039,7 @@ fn run_source(src, path, script_args) {
 fn ast_dump(n) {
     let kind = n[0]
     if kind == "int" or kind == "float" or kind == "str" or kind == "ident" or kind == "bool" {
-        return "(" + kind + " " + repr(n[2]) + ")"
+        return "(" + kind + " " + v_repr(n[2]) + ")"
     }
     if kind == "nil" { return "(nil)" }
     if kind == "break" { return "(break)" }
@@ -1856,7 +2073,7 @@ fn ast_dump(n) {
         let out = "(istr"
         for part in n[2] {
             if part[0] == "s" {
-                out += " " + repr(part[1])
+                out += " " + v_repr(part[1])
             } else {
                 out += " " + ast_dump(part[1])
             }
@@ -1942,7 +2159,7 @@ if len(args) == 0 {
 if args[0] == "--lex" {
     if len(args) < 2 { usage() }
     for t in lex(read(args[1])) {
-        print(repr(t))
+        print(v_repr(t))
     }
     exit(0)
 }

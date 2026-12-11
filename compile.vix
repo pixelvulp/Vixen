@@ -685,6 +685,7 @@ fn c_join(pieces) {
 fn c_patch() {
     CODE = c_join(CHUNKS)
     if len(BUF) > 0 { CODE += BUF }
+    DATA = c_join(DATA_PIECES)
     # data references: absolute addresses into the blob after the code.
     # The blob starts 8-byte aligned so pointers carry the even pointer tag.
     let pad = (8 - ((elf.CODE_OFF + len(CODE)) % 8)) % 8
@@ -950,6 +951,9 @@ fn c_sar1(r) {
 fn c_shl_imm(r, n) {
     return c_rex(1, 0, c_hi(r)) + c_b(193) + c_b(224 + (r % 8)) + c_b(n)
 }
+fn c_sar_imm(r, n) {
+    return c_rex(1, 0, c_hi(r)) + c_b(193) + c_b(248 + (r % 8)) + c_b(n)
+}
 fn c_dec(r) {
     return c_rex(1, 0, c_hi(r)) + c_b(255) + c_b(200 + (r % 8))
 }
@@ -981,27 +985,45 @@ fn c_xor32(a, b) {
 # once the final code length is known.
 
 let DATA = ""
+let DATA_PIECES = []
+let DATA_LEN = 0
 let DATA_POS = {}
 let DFIX = []
 let DATA_PAD = 0
 
+# DATA is assembled as chunks and joined once in c_patch: the compiled fox
+# allocates every intermediate string of a += into a bump arena that never
+# frees, so appending to one growing string is quadratic there.
+fn c_data_add(s) {
+    push(DATA_PIECES, s)
+    DATA_LEN += len(s)
+}
+
+fn c_data_align() {
+    let p = (8 - (DATA_LEN % 8)) % 8
+    let i = 0
+    while i < p {
+        c_data_add(byte(0))
+        i += 1
+    }
+}
+
 fn c_data_reset() {
     DATA = ""
+    DATA_PIECES = []
+    DATA_LEN = 0
     DATA_POS = {}
     DFIX = []
 }
 
 fn c_data_str(name, content) {
-    while (len(DATA) % 8) != 0 {
-        DATA += byte(0)
-    }
-    DATA_POS[name] = len(DATA)
-    DATA += elf.u64(2)              # tag: string
-    DATA += elf.u64(len(content))
-    DATA += content
-    while (len(DATA) % 8) != 0 {
-        DATA += byte(0)             # keep the next struct aligned too
-    }
+    c_data_align()
+    DATA_POS[name] = DATA_LEN
+    c_data_add(elf.u64(2))          # tag: string
+    c_data_add(elf.u64(len(content)))
+    c_data_add(content)
+    c_data_add(byte(0))             # NUL tail — kernel syscalls take char*
+    c_data_align()                  # keep the next struct aligned too
 }
 
 # mov reg, imm64 — the imm64 gets patched to the data address of `name`
@@ -1240,9 +1262,9 @@ fn c_pop_fail_r12(msg) {
 fn c_gen_expr(e) {
     let kind = e[0]
     if kind == "num" {
-        if e[2] > 4611686018427387903 or e[2] < -4611686018427387903 {
+        if e[2] > 2305843009213693951 or e[2] < -2305843009213693951 {
             c_die("line " + str(e[1]) + ": " + str(e[2]) +
-                  " does not fit a compiled number — they reach ±4611686018427387903 (the interpreter is the home of the full 64 bits)")
+                  " does not fit a compiled number — they reach ±2305843009213693951 (the interpreter is the home of the full 64 bits)")
         }
         c_emit(c_mov_imm(R_RAX, c_enc_int(e[2])))
         return
@@ -1460,6 +1482,18 @@ fn c_gen_call(e) {
         c_emit(c_mov_imm(R_RAX, 0))
         return
     }
+    if name == "write" or name == "ewrite" {
+        let fd = 1
+        if name == "ewrite" { fd = 2 }
+        for a in args {
+            c_gen_expr(a)
+            c_emit(c_rr(137, R_RDI, R_RAX))
+            c_emit(elf.mov_r32_imm(2, fd))
+            c_call("rt_print")
+        }
+        c_emit(c_mov_imm(R_RAX, 0))
+        return
+    }
     if name == "exit" {
         if len(args) != 1 {
             c_die("line " + str(line) + ": exit() takes 1 argument, got " + str(len(args)))
@@ -1491,9 +1525,22 @@ fn c_gen_call(e) {
         c_call("rt_slice")
         return
     }
+    let zero = {"pwd": "rt_pwd", "globals": "rt_globals"}
+    if name in zero {
+        if len(args) != 0 {
+            c_die("line " + str(line) + ": " + name + "() takes no arguments, got " + str(len(args)))
+        }
+        c_call(zero[name])
+        return
+    }
     let one = {"len": "rt_len", "int": "rt_int", "str": "rt_str",
-               "byte": "rt_byte", "read": "rt_read"}
-    let two = {"push": "rt_push", "write_file": "rt_write_file", "chmod": "rt_chmod"}
+               "byte": "rt_byte", "read": "rt_read",
+               "type": "rt_type", "ord": "rt_ord", "chr": "rt_chr",
+               "exists": "rt_exists", "is_file": "rt_is_file", "is_dir": "rt_is_dir",
+               "pop": "rt_pop",
+               "float": "rt_float", "repr": "rt_repr"}
+    let two = {"push": "rt_push", "write_file": "rt_write_file", "chmod": "rt_chmod",
+               "apply": "rt_apply", "append_file": "rt_append_file"}
     if name in one {
         if len(args) != 1 {
             c_die("line " + str(line) + ": " + name + "() takes 1 argument, got " + str(len(args)))
@@ -1522,7 +1569,7 @@ fn c_gen_call(e) {
     }
     if not (target in FNS) {
         c_die("line " + str(line) + ": call to unknown function '" + name +
-              "' — compiled programs know the builtins: print eprint exit len slice push int str byte floor read write_file chmod")
+              "' — compiled programs know the builtins: print eprint write ewrite exit len slice push pop int str byte floor read write_file append_file chmod exists is_file is_dir pwd type ord chr apply globals repr float")
     }
     if len(args) != len(FNS[target][3]) {
         c_die("line " + str(line) + ": " + name + "() takes " +
@@ -1654,16 +1701,23 @@ fn c_gen_stmt(s) {
         let lfmap = c_new_label("for_mapkey_")
         c_jcc(132, lfmap)
         c_call("rt_index")
-        let lfmk = c_new_label("for_keydone_")
-        c_jmp(lfmk)
-        c_label(lfmap)
-        c_call("rt_mapkey")
-        c_label(lfmk)
         c_emit(c_store(R_RAX, c_lookup(s[2])))
         if s[3] != nil {
             c_emit(c_load(R_RAX, c_slot(idx_slot)))
             c_emit(c_store(R_RAX, c_lookup(s[3])))
         }
+        let lfmk = c_new_label("for_keydone_")
+        c_jmp(lfmk)
+        c_label(lfmap)
+        c_call("rt_mapkey")
+        c_emit(c_store(R_RAX, c_lookup(s[2])))
+        if s[3] != nil {
+            c_emit(c_rr(137, R_RSI, R_RAX))    # rsi = the key
+            c_emit(c_load(R_RDI, c_slot(seq_slot)))
+            c_call("rt_mapget")                # rax = the value at that key
+            c_emit(c_store(R_RAX, c_lookup(s[3])))
+        }
+        c_label(lfmk)
         let save_brk = BRK_LABEL
         let save_cont = CONT_LABEL
         BRK_LABEL = lend
@@ -1803,11 +1857,25 @@ fn c_rt_epilogue() {
 fn c_gen_runtime() {
     # the shared "nil" string used by print and str()
     c_data_str("d_nil", "nil")
+    c_data_str("d_int", "int")
+    c_data_str("d_str", "str")
+    c_data_str("d_list", "list")
+    c_data_str("d_map", "map")
+
+    # a static empty map — the compiled kernel has no dynamic global table,
+    # so its globals() stub hands back this
+    c_data_align()
+    DATA_POS["d_empty_map"] = DATA_LEN
+    c_data_add(elf.u64(4))
+    c_data_add(elf.u64(0))
+    c_data_add(elf.u64(0))
+    c_data_add(elf.u64(0))
+    c_data_add(elf.u64(0))
 
     # rt_init: mmap the arena (64MB) -> r13 = end, r14 = bump
     c_label("rt_init")
     c_emit(c_mov_imm(R_RDI, 0))
-    c_emit(c_mov_imm(R_RSI, 67108864))
+    c_emit(c_mov_imm(R_RSI, 1073741824))
     c_emit(c_mov_imm(R_RDX, 3))
     c_emit(c_mov_imm(R_R10, 34))
     c_emit(c_mov_imm(R_R8, -1))
@@ -1816,7 +1884,7 @@ fn c_gen_runtime() {
     c_emit(elf.syscall())
     c_emit(c_rr(137, R_R13, R_RAX))
     c_emit(c_rr(137, R_R14, R_RAX))        # both saved before rax is reused
-    c_emit(c_mov_imm(R_RAX, 67108864))
+    c_emit(c_mov_imm(R_RAX, 1073741824))
     c_emit(c_rr(1, R_R13, R_RAX))
     c_emit(c_ret())
 
@@ -3157,11 +3225,33 @@ fn c_gen_runtime() {
     c_emit(c_store_8(R_R10, R_RAX, 16))
     c_emit(c_ret())
 
+    # rt_cpath: rdi = string -> rax = NUL-terminated byte copy in the arena.
+    # Runtime-built strings (argv, user data) carry no NUL tail, so every
+    # path handed to a kernel syscall must pass through here first.
+    c_label("rt_cpath")
+    c_emit(c_push(R_RDI))
+    c_emit(c_mem_rr(139, R_R10, R_RDI, 8))
+    c_emit(c_rr(137, R_RDI, R_R10))
+    c_emit(c_rm_imm(0, R_RDI, 1))
+    c_call("rt_alloc")
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 0))
+    c_emit(c_mem_rr(139, R_RSI, R_RSP, 0))
+    c_emit(c_mem_rr(141, R_RSI, R_RSI, 16))
+    c_emit(c_rr(137, R_RCX, R_R10))
+    c_emit(c_push(R_RAX))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(c_store_imm8(R_RDI, 0, 0))
+    c_emit(c_pop(R_RAX))
+    c_emit(c_rm_imm(0, 4, 8))
+    c_emit(c_ret())
+
     # rt_read: rdi = path string -> file contents as a string
     c_label("rt_read")
     c_rt_prologue()
     c_emit(c_push(R_RBX))
-    c_emit(c_mem_rr(141, R_RDI, R_RDI, 16))
+    c_call("rt_cpath")
+    c_emit(c_rr(137, R_RDI, R_RAX))
     c_emit(c_xor32(6, 6))
     c_emit(c_mov_imm(R_RAX, 2))             # open
     c_emit(elf.syscall())
@@ -3212,9 +3302,9 @@ fn c_gen_runtime() {
 
     # rt_write_file: rdi = path string, rsi = data string -> nil
     c_label("rt_write_file")
-    c_emit(c_rr(137, R_R10, R_RDI))
     c_emit(c_rr(137, R_R8, R_RSI))
-    c_emit(c_mem_rr(141, R_RDI, R_R10, 16))
+    c_call("rt_cpath")
+    c_emit(c_rr(137, R_RDI, R_RAX))
     c_emit(elf.mov_r32_imm(6, 577))         # O_WRONLY|O_CREAT|O_TRUNC
     c_emit(elf.mov_r32_imm(2, 420))         # 0644
     c_emit(c_mov_imm(R_RAX, 2))             # open
@@ -3236,9 +3326,390 @@ fn c_gen_runtime() {
     c_label(lwe)
     c_rt_fail("write_file: cannot open that file")
 
+    # rt_append_file: rdi = path string, rsi = data string -> nil
+    c_label("rt_append_file")
+    c_emit(c_rr(137, R_R8, R_RSI))
+    c_call("rt_cpath")
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(elf.mov_r32_imm(6, 1089))        # O_WRONLY|O_CREAT|O_APPEND
+    c_emit(elf.mov_r32_imm(2, 420))         # 0644
+    c_emit(c_mov_imm(R_RAX, 2))             # open
+    c_emit(elf.syscall())
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let laf = c_new_label("af_err_")
+    c_jcc(136, laf)
+    c_emit(c_rr(137, R_R9, R_RAX))          # fd
+    c_emit(c_rr(137, R_RDI, R_R9))
+    c_emit(c_mem_rr(141, R_RSI, R_R8, 16))
+    c_emit(c_mem_rr(139, R_RDX, R_R8, 8))
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(elf.syscall())
+    c_emit(c_rr(137, R_RDI, R_R9))
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(elf.syscall())
+    c_emit(c_xor32(0, 0))
+    c_emit(c_ret())
+    c_label(laf)
+    c_rt_fail("append_file: cannot open that file")
+
+    # rt_type: rdi = value -> its type name as a string
+    c_label("rt_type")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let ltyp = c_new_label("type_ptr_")
+    c_jcc(132, ltyp)                        # even -> nil or pointer
+    c_data_ref(R_RAX, "d_int")              # odd -> int
+    c_emit(c_ret())
+    c_label(ltyp)
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let ltyn = c_new_label("type_nil_")
+    c_jcc(132, ltyn)                        # zero -> nil
+    c_emit(c_mem_rr(139, R_RAX, R_RDI, 0))  # struct tag
+    c_emit(c_rm_imm(7, R_RAX, 2))
+    let ltys = c_new_label("type_str_")
+    c_jcc(132, ltys)
+    c_emit(c_rm_imm(7, R_RAX, 3))
+    let ltyl = c_new_label("type_list_")
+    c_jcc(132, ltyl)
+    c_emit(c_rm_imm(7, R_RAX, 4))
+    let ltym = c_new_label("type_map_")
+    c_jcc(132, ltym)
+    c_rt_fail("type: a value the kernel does not know — the fox found a strange footprint")
+    c_label(ltys)
+    c_data_ref(R_RAX, "d_str")
+    c_emit(c_ret())
+    c_label(ltyl)
+    c_data_ref(R_RAX, "d_list")
+    c_emit(c_ret())
+    c_label(ltym)
+    c_data_ref(R_RAX, "d_map")
+    c_emit(c_ret())
+    c_label(ltyn)
+    c_data_ref(R_RAX, "d_nil")
+    c_emit(c_ret())
+
+    # rt_ord: rdi = string -> first codepoint as an encoded int
+    c_label("rt_ord")
+    c_emit(c_mem_rr(139, R_R11, R_RDI, 8))  # len
+    c_emit(c_rr(133, R_R11, R_R11))
+    let lor0 = c_new_label("ord_empty_")
+    c_jcc(132, lor0)
+    c_emit(c_mem_rr(141, R_R10, R_RDI, 16)) # bytes (LEA — they are inline)
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(0, R_R10, 0))
+                                            # movzx eax, byte [r10]
+    c_emit(c_rr(137, R_R8, R_RAX))          # r8 = lead byte
+    c_emit(c_rm_imm(7, R_RAX, 128))
+    let lora = c_new_label("ord_ascii_")
+    c_jcc(140, lora)                        # jl -> ascii
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 224))         # and rax, 0xE0
+    c_emit(c_rm_imm(7, R_RAX, 192))
+    c_emit(c_rm_imm(7, R_R11, 2))
+    let lor2 = c_new_label("ord_try3_")
+    c_jcc(133, lor2)                        # lead or len wrong -> try 3-byte
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 31))
+    c_emit(c_shl_imm(R_RAX, 6))
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(1, R_R10, 1))
+                                            # movzx ecx, byte [r10+1]
+    c_emit(c_rm_imm(4, R_RCX, 63))
+    c_emit(c_rr(9, R_RAX, R_RCX))
+    c_jmp("lor1")
+    c_label(lor2)
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 240))         # and rax, 0xF0
+    c_emit(c_rm_imm(7, R_RAX, 224))
+    c_emit(c_rm_imm(7, R_R11, 3))
+    let lor3 = c_new_label("ord_try4_")
+    c_jcc(133, lor3)
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 15))
+    c_emit(c_shl_imm(R_RAX, 12))
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(1, R_R10, 1))
+    c_emit(c_rm_imm(4, R_RCX, 63))
+    c_emit(c_shl_imm(R_RCX, 6))
+    c_emit(c_rr(9, R_RAX, R_RCX))
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(2, R_R10, 2))
+                                            # movzx ecx, byte [r10+2]
+    c_emit(c_rm_imm(4, R_RCX, 63))
+    c_emit(c_rr(9, R_RAX, R_RCX))
+    c_jmp("lor1")
+    c_label(lor3)
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 248))         # and rax, 0xF8
+    c_emit(c_rm_imm(7, R_RAX, 240))
+    c_emit(c_rm_imm(7, R_R11, 4))
+    let lor4 = c_new_label("ord_bad_")
+    c_jcc(133, lor4)
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 7))
+    c_emit(c_shl_imm(R_RAX, 18))
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(1, R_R10, 1))
+    c_emit(c_rm_imm(4, R_RCX, 63))
+    c_emit(c_shl_imm(R_RCX, 12))
+    c_emit(c_rr(9, R_RAX, R_RCX))
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(2, R_R10, 2))
+    c_emit(c_rm_imm(4, R_RCX, 63))
+    c_emit(c_shl_imm(R_RCX, 6))
+    c_emit(c_rr(9, R_RAX, R_RCX))
+    c_emit(c_rex4(0, 0, 0, c_hi(R_R10)) + c_b(15) + c_b(182) + c_modrm(3, R_R10, 3))
+                                            # movzx ecx, byte [r10+3]
+    c_emit(c_rm_imm(4, R_RCX, 63))
+    c_emit(c_rr(9, R_RAX, R_RCX))
+    c_label("lor1")
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(0, R_RAX, 1))           # encode the int
+    c_emit(c_ret())
+    c_label(lora)
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(0, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lor0)
+    c_rt_fail("ord() of empty string")
+    c_label(lor4)
+    c_rt_fail("ord() of invalid utf-8 — the fox bit into a broken byte")
+
+    # rt_chr: rdi = encoded codepoint -> utf-8 string
+    c_label("rt_chr")
+    c_emit(c_sar1(R_RDI))                   # decode the int
+    c_emit(c_rm_imm(7, R_RDI, 0))
+    let lchb = c_new_label("chr_bad_")
+    c_jcc(140, lchb)                        # jl -> out of range
+    c_emit(c_mov_imm(R_RAX, 1114111))
+    c_emit(c_rr(57, R_RDI, R_RAX))
+    c_jcc(143, lchb)                        # jg -> out of range
+    c_emit(c_rr(137, R_R8, R_RDI))          # r8 = codepoint (rt_alloc keeps it)
+    c_emit(c_mov_imm(R_R10, 1))
+    c_emit(c_mov_imm(R_RAX, 128))
+    c_emit(c_rr(57, R_R8, R_RAX))
+    let lch2 = c_new_label("chr_n2_")
+    c_jcc(140, lch2)
+    c_emit(c_mov_imm(R_R10, 2))
+    c_emit(c_mov_imm(R_RAX, 2048))
+    c_emit(c_rr(57, R_R8, R_RAX))
+    let lch3 = c_new_label("chr_n3_")
+    c_jcc(140, lch3)
+    c_emit(c_mov_imm(R_R10, 3))
+    c_emit(c_mov_imm(R_RAX, 65536))
+    c_emit(c_rr(57, R_R8, R_RAX))
+    let lch4 = c_new_label("chr_n4_")
+    c_jcc(140, lch4)
+    c_emit(c_mov_imm(R_R10, 4))
+    c_label(lch4)
+    c_label(lch3)
+    c_label(lch2)
+    c_rt_prologue()
+    c_emit(c_push(R_RBX))                   # [rbp-8] the string struct
+    c_emit(c_rr(137, R_RDI, R_R10))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")
+    c_emit(c_rr(137, R_RBX, R_RAX))         # rbx = string struct
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))  # length
+    c_emit(c_mem_rr(141, R_R9, R_RAX, 16))  # byte buffer
+    c_emit(c_rr(137, R_RCX, R_R10))         # rcx = n
+    c_emit(c_cmp8_imm8(1, 1))
+    let lcs1 = c_new_label("chr_case1_")
+    c_jcc(132, lcs1)
+    c_emit(c_cmp8_imm8(1, 2))
+    let lcs2 = c_new_label("chr_case2_")
+    c_jcc(132, lcs2)
+    c_emit(c_cmp8_imm8(1, 3))
+    let lcs3 = c_new_label("chr_case3_")
+    c_jcc(132, lcs3)
+    c_emit(c_rr(137, R_RAX, R_R8))          # 4 bytes
+    c_emit(c_sar_imm(R_RAX, 18))
+    c_emit(c_rm_imm(4, R_RAX, 7))
+    c_emit(c_rm_imm(1, R_RAX, 240))
+    c_emit(c_store_8(R_RAX, R_R9, 0))
+    c_emit(c_rr(137, R_RDX, R_R8))
+    c_emit(c_sar_imm(R_RDX, 12))
+    c_emit(c_rm_imm(4, R_RDX, 63))
+    c_emit(c_rm_imm(1, R_RDX, 128))
+    c_emit(c_store_8(R_RDX, R_R9, 1))
+    c_emit(c_rr(137, R_RSI, R_R8))
+    c_emit(c_sar_imm(R_RSI, 6))
+    c_emit(c_rm_imm(4, R_RSI, 63))
+    c_emit(c_rm_imm(1, R_RSI, 128))
+    c_emit(c_store_8(R_RSI, R_R9, 2))
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 63))
+    c_emit(c_rm_imm(1, R_RAX, 128))
+    c_emit(c_store_8(R_RAX, R_R9, 3))
+    c_jmp("lchd")
+    c_label(lcs3)
+    c_emit(c_rr(137, R_RAX, R_R8))          # 3 bytes
+    c_emit(c_sar_imm(R_RAX, 12))
+    c_emit(c_rm_imm(4, R_RAX, 15))
+    c_emit(c_rm_imm(1, R_RAX, 224))
+    c_emit(c_store_8(R_RAX, R_R9, 0))
+    c_emit(c_rr(137, R_RDX, R_R8))
+    c_emit(c_sar_imm(R_RDX, 6))
+    c_emit(c_rm_imm(4, R_RDX, 63))
+    c_emit(c_rm_imm(1, R_RDX, 128))
+    c_emit(c_store_8(R_RDX, R_R9, 1))
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 63))
+    c_emit(c_rm_imm(1, R_RAX, 128))
+    c_emit(c_store_8(R_RAX, R_R9, 2))
+    c_jmp("lchd")
+    c_label(lcs2)
+    c_emit(c_rr(137, R_RAX, R_R8))          # 2 bytes
+    c_emit(c_sar_imm(R_RAX, 6))
+    c_emit(c_rm_imm(4, R_RAX, 31))
+    c_emit(c_rm_imm(1, R_RAX, 192))
+    c_emit(c_store_8(R_RAX, R_R9, 0))
+    c_emit(c_rr(137, R_RAX, R_R8))
+    c_emit(c_rm_imm(4, R_RAX, 63))
+    c_emit(c_rm_imm(1, R_RAX, 128))
+    c_emit(c_store_8(R_RAX, R_R9, 1))
+    c_jmp("lchd")
+    c_label(lcs1)
+    c_emit(c_store_8(R_R8, R_R9, 0))        # 1 byte
+    c_label("lchd")
+    c_emit(c_rr(137, R_RAX, R_RBX))
+    c_emit(c_pop(R_RBX))
+    c_rt_epilogue()
+    c_emit(c_ret())
+    c_label(lchb)
+    c_rt_fail("chr() out of range — the fox only carries codepoints up to 1114111")
+
+    # rt_stat: rdi = path string -> encoded kind (0 none, 1 file, 2 dir, 3 other)
+    c_label("rt_stat")
+    c_rt_prologue()
+    c_emit(c_push(R_RDI))                   # [rbp-8] the path string
+    c_emit(c_mem_rr(139, R_RSI, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_R10, R_RSI, 8))  # len
+    c_emit(c_rr(137, R_RDI, R_R10))
+    c_emit(c_rm_imm(0, R_RDI, 17))
+    c_call("rt_alloc")                      # NUL-terminated copy, keeps r10
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16)) # dst bytes in the arena
+    c_emit(c_mem_rr(139, R_RSI, R_RBP, -8)) # the string struct
+    c_emit(c_mem_rr(141, R_RSI, R_RSI, 16)) # src bytes
+    c_emit(c_rr(137, R_RCX, R_R10))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(c_store_imm8(R_RDI, 0, 0))       # NUL after the copied bytes
+    c_emit(c_mem_rr(141, R_RSI, R_RBP, -176))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16)) # the NUL-terminated bytes
+    c_emit(c_mov_imm(R_RAX, 4))             # stat
+    c_emit(elf.syscall())
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lstf = c_new_label("stat_none_")
+    c_jcc(136, lstf)                        # js — negative means failure
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -152))  # st_mode (buf + 24)
+    c_emit(c_rm_imm(4, R_RAX, 61440))          # and rax, 0xF000
+    c_emit(c_rm_imm(7, R_RAX, 32768))
+    let lstfl = c_new_label("stat_file_")
+    c_jcc(132, lstfl)
+    c_emit(c_rm_imm(7, R_RAX, 16384))
+    let lstdr = c_new_label("stat_dir_")
+    c_jcc(132, lstdr)
+    c_emit(c_mov_imm(R_RAX, 3))                # some other beast
+    c_jmp("lstd")
+    c_label(lstdr)
+    c_emit(c_mov_imm(R_RAX, 2))
+    c_jmp("lstd")
+    c_label(lstfl)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_label("lstd")
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(0, R_RAX, 1))
+    c_rt_epilogue()
+    c_emit(c_ret())
+    c_label(lstf)
+    c_emit(c_mov_imm(R_RAX, 1))                # enc(0): nothing there
+    c_rt_epilogue()
+    c_emit(c_ret())
+
+    # rt_exists / rt_is_file / rt_is_dir: rdi = path -> encoded bool
+    c_label("rt_exists")
+    c_call("rt_stat")
+    c_emit(c_rm_imm(7, R_RAX, 1))
+    c_emit(c_b(15) + c_b(149) + c_b(192))      # setne al
+    c_jmp("lstatb")
+    c_label("rt_is_file")
+    c_call("rt_stat")
+    c_emit(c_rm_imm(7, R_RAX, 3))              # enc(1)
+    c_emit(c_b(15) + c_b(148) + c_b(192))      # sete al
+    c_jmp("lstatb")
+    c_label("rt_is_dir")
+    c_call("rt_stat")
+    c_emit(c_rm_imm(7, R_RAX, 5))              # enc(2)
+    c_emit(c_b(15) + c_b(148) + c_b(192))      # sete al
+    c_label("lstatb")
+    c_emit(c_movzx_rax_al())
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(0, R_RAX, 1))
+    c_emit(c_ret())
+
+    # rt_pwd: no arguments -> the working directory as a string
+    c_label("rt_pwd")
+    c_rt_prologue()
+    c_emit(c_mem_rr(141, R_RDI, R_RBP, -4112))
+    c_emit(c_mov_imm(R_RSI, 4096))
+    c_emit(c_mov_imm(R_RAX, 79))               # getcwd
+    c_emit(elf.syscall())
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lpwe = c_new_label("pwd_err_")
+    c_jcc(136, lpwe)
+    c_emit(c_dec(R_RAX))                       # getcwd counts the NUL
+    c_emit(c_rr(137, R_R10, R_RAX))            # length
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                         # keeps r10
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_mem_rr(141, R_RSI, R_RBP, -4112))
+    c_emit(c_rr(137, R_RCX, R_R10))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_rt_epilogue()
+    c_emit(c_ret())
+    c_label(lpwe)
+    c_rt_fail("pwd: the fox lost the burrow path")
+
+    # rt_pop: rdi = list -> last item, the list shrinks by one
+    c_label("rt_pop")
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))     # count
+    c_emit(c_rr(133, R_RCX, R_RCX))
+    let lpop0 = c_new_label("pop_empty_")
+    c_jcc(132, lpop0)
+    c_emit(c_mem_rr(139, R_RAX, R_RDI, 24))    # items
+    c_emit(c_dec(R_RCX))
+    c_emit(c_load_midx(R_RAX, R_RAX, R_RCX, 0))
+    c_emit(c_mem_rr(139, R_RDX, R_RDI, 8))
+    c_emit(c_dec(R_RDX))
+    c_emit(c_mem_rr(137, R_RDX, R_RDI, 8))     # count -= 1
+    c_emit(c_ret())
+    c_label(lpop0)
+    c_rt_fail("pop() of empty list — the fox reached into an empty burrow")
+
+    # rt_float: the compiled kernel carries no floats — die with a hint
+    c_label("rt_float")
+    c_rt_fail("floats are not in the compiled kernel yet — the ROM fox keeps them; the compiled fox hunts whole numbers")
+
+    # rt_repr: repr is woven in Vixen (v_repr) — this is only a safety net
+    c_label("rt_repr")
+    c_rt_fail("repr: unreachable — the fox quotes with its own teeth")
+
+    # rt_apply: raw kernel functions do not exist among compiled values
+    c_label("rt_apply")
+    c_rt_fail("apply: that value is not callable — the compiled fox found no function here")
+
+    # rt_globals: no dynamic global table — hand back an empty map
+    c_label("rt_globals")
+    c_data_ref(R_RAX, "d_empty_map")
+    c_emit(c_ret())
+
     # rt_chmod: rdi = path string, rsi = encoded mode -> nil
     c_label("rt_chmod")
-    c_emit(c_mem_rr(141, R_RDI, R_RDI, 16))
+    c_emit(c_rr(137, R_R11, R_RSI))         # the mode, across rt_cpath
+    c_call("rt_cpath")
+    c_emit(c_rr(137, R_RDI, R_RAX))
+    c_emit(c_rr(137, R_RSI, R_R11))
     c_emit(c_sar1(R_RSI))
     c_emit(c_mov_imm(R_RAX, 90))
     c_emit(elf.syscall())
