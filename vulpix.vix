@@ -348,6 +348,91 @@ fn current_rev(dir) {
     return r.out.trim()
 }
 
+# ---------- the walking fox ----------
+#
+# While a package is downloading, a small vulpix trots across the progress
+# line. The fetch runs in the background and vulpix polls for it, redrawing
+# two frames of fox plus a bar until git is done. It only animates on a
+# terminal (TERM set and not "dumb"); set VULPIX_NOANIM to force it off.
+
+let FOX_FRAMES = [
+    ["   /\\_/\\", "  ( -.-)~\\", "   /  /"],
+    ["   /\\_/\\", "  ( -.-) ~", "   u  u"],
+    ["   /\\_/\\", "  ( -.-)~\\", "   /  |"],
+    ["   /\\_/\\", "  ( o.o) ~", "   |  u"]
+]
+
+let ANIM = {on: false, lines: 0, frame: 0, tick: 0, label: ""}
+
+fn anim_detect() {
+    let t = env("TERM")
+    ANIM.on = t != nil and t != "dumb" and env("VULPIX_NOANIM") == nil
+}
+
+fn repeat_ch(ch, n) {
+    let s = ""
+    let i = 0
+    while i < n { s += ch; i += 1 }
+    return s
+}
+
+fn anim_bar() {
+    let w = 18
+    let fill = ANIM.tick % (w + 1)
+    return "  [" + repeat_ch("=", fill) + repeat_ch(" ", w - fill) + "] " + ANIM.label
+}
+
+fn anim_draw() {
+    let f = FOX_FRAMES[ANIM.frame % len(FOX_FRAMES)]
+    if ANIM.lines > 0 { ewrite("\e[" + str(ANIM.lines) + "A\r") }
+    ewrite("\e[K" + f[0] + "\n")
+    ewrite("\e[K" + f[1] + "\n")
+    ewrite("\e[K" + f[2] + "\n")
+    ewrite("\e[K" + anim_bar() + "\n")
+    ANIM.lines = 4
+    ANIM.frame += 1
+    ANIM.tick += 1
+}
+
+fn anim_clear() {
+    if ANIM.lines > 0 {
+        ewrite("\e[" + str(ANIM.lines) + "A\r\e[J")
+        ANIM.lines = 0
+    }
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# Run a slow git command, animating the walking fox while it works. The
+# command is backgrounded with its output captured to files, and vulpix
+# polls for the status file, redrawing the fox each tick.
+fn git_slow(cmd, label) {
+    if not ANIM.on { return run(cmd) }
+    let stat = MODDIR + "/.fetch.stat"
+    let log = MODDIR + "/.fetch.log"
+    if is_file(stat) { rm(stat) }
+    if is_file(log) { rm(log) }
+    ANIM.label = label
+    ANIM.tick = 0
+    let inner = "( " + cmd + " ) </dev/null > " + sh_quote(log) + " 2>&1; echo $? > " + sh_quote(stat)
+    let bg = run("sh -c " + sh_quote(inner) + " >/dev/null 2>/dev/null &")
+    if not bg.ok { return run(cmd) }
+    while true {
+        anim_draw()
+        if is_file(stat) { break }
+        sleep(0.13)
+    }
+    let code = int(trim(read(stat)))
+    anim_clear()
+    let err = ""
+    if code != 0 { err = trim(read_or_empty(log)) }
+    rm(stat)
+    if is_file(log) { rm(log) }
+    return {ok: code == 0, out: "", err: err}
+}
+
 fn clone_dep(alias, spec, rev) {
     let dir = MODDIR + "/" + alias
     if is_dir(dir) {
@@ -358,21 +443,23 @@ fn clone_dep(alias, spec, rev) {
     }
     let url = source_url(spec.source)
     mkdir_p(MODDIR)
-    let r = run("git clone --quiet --depth 1 {url} {dir}")
+    let what = "fetching " + alias
+    if rev != nil { what += " @ " + slice(rev, 0, 7) }
+    let r = git_slow("git clone --quiet --depth 1 {url} {dir}", what)
     if not r.ok {
         rm_rf(dir)
-        r = run("git clone --quiet {url} {dir}")
+        r = git_slow("git clone --quiet {url} {dir}", what)
         if not r.ok { fail("git clone failed for " + alias + ": " + r.err) }
     }
     if rev != nil {
-        let fr = run("git -C {dir} fetch --quiet --depth 1 origin {rev}")
+        let fr = git_slow("git -C {dir} fetch --quiet --depth 1 origin {rev}", what)
         if fr.ok {
             if not run("git -C {dir} checkout --quiet FETCH_HEAD").ok {
                 fail("cannot check out " + rev + " in " + alias)
             }
         } else {
             rm_rf(dir)
-            let fr2 = run("git clone --quiet {url} {dir}")
+            let fr2 = git_slow("git clone --quiet {url} {dir}", what)
             if not fr2.ok { fail("git clone failed for " + alias + ": " + fr2.err) }
             if not run("git -C {dir} checkout --quiet {rev}").ok {
                 fail("cannot check out " + rev + " in " + alias)
@@ -632,7 +719,7 @@ fn cmd_add(rest) {
     if is_dir(dir) { fail(dir + " already exists — remove it first: vixen vulpix.vix remove " + alias) }
     clone_dep(alias, {source: source}, nil)
     if ref != nil {
-        let fr = run("git -C {dir} fetch --quiet --depth 1 origin {ref}")
+        let fr = git_slow("git -C {dir} fetch --quiet --depth 1 origin {ref}", "fetching " + alias + " @ " + ref)
         if not fr.ok { fail("cannot fetch " + ref + " for " + alias + ": " + fr.err) }
         if not run("git -C {dir} checkout --quiet FETCH_HEAD").ok {
             fail("cannot check out " + ref + " in " + alias)
@@ -766,6 +853,7 @@ fn usage() {
 }
 
 fn main_vulpix(argv) {
+    anim_detect()
     let cmd = argv[0]
     let rest = []
     for i in 1..len(argv) {
