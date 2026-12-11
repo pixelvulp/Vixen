@@ -58,7 +58,7 @@ Run it:
 ./vixen examples/hello.vix Foxy     # script arguments land in `args`
 ./vixen --native examples/hello.vix # same script on the built-in fast interpreter
 ./vixen -e 'print(1 + 2)'           # one-liners
-./vixen                             # interactive shell (REPL)
+./vixen                             # interactive shell: code in, commands too
 make test                           # run the test suite on both interpreters
 ```
 
@@ -122,6 +122,10 @@ cd("/tmp")
 env("HOME")                  # read the environment
 setenv("EDITOR", "vixen")
 ```
+
+And `./vixen` with no script is a shell itself: type Vixen code, or just
+type a command — `ls -la`, `cd /tmp`, `export FOO=1`, `git status`. See
+"The interactive shell" in `docs/REFERENCE.md`.
 
 And when something goes wrong, Vixen doesn't just complain — it helps:
 
