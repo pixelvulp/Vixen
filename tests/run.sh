@@ -25,6 +25,40 @@ code=0
 ./vixen examples/fizzbuzz.vix | head -3
 ./vixen examples/hello.vix Foxy
 
+echo "== shell mode =="
+out=$(printf '1 + 2\n' | ./vixen | grep -F 'vix> = 3')
+[ -n "$out" ]
+
+out=$(printf 'let x = 41\nx + 1\n' | ./vixen | grep -F 'vix> = 42')
+[ -n "$out" ]
+
+out=$(printf 'echo shell-fox\n' | ./vixen | grep -F 'vix> shell-fox')
+[ -n "$out" ]
+
+out=$(printf 'ls tests | head -1\n' | ./vixen | grep -F 'vix> all.vix')
+[ -n "$out" ]
+
+out=$(printf 'cd /\npwd\nexit\n' | ./vixen | grep -F 'vix> /')
+[ -n "$out" ]
+
+out=$(printf 'export VIX_TEST_FOX=17\nprint(env("VIX_TEST_FOX"))\n' | ./vixen | grep -F 'vix> 17')
+[ -n "$out" ]
+
+out=$(printf 'VIX_TEST_FOX=18\nprint(env("VIX_TEST_FOX"))\n' | ./vixen | grep -F 'vix> 18')
+[ -n "$out" ]
+
+out=$(printf 'cd ~\npwd\nexit\n' | ./vixen | grep -F "vix> $HOME")
+[ -n "$out" ]
+
+printf 'definitely-not-a-command-fox\n' | ./vixen 2>&1 | grep -q "not in \$PATH"
+
+out=$(printf 'grep foxzy /dev/null\n' | ./vixen 2>&1 | grep -c 'exit 1')
+[ "$out" -ge 1 ] || { echo "expected exit status line"; exit 1; }
+
+code=0
+printf 'exit 3\n' | ./vixen >/dev/null 2>&1 || code=$?
+[ "$code" -eq 3 ] || { echo "shell exit code check failed"; exit 1; }
+
 echo "== fox hints =="
 ./vixen -e 'let name = 1
 print(nmae)' 2>&1 | grep -q "did you mean 'name'"
@@ -59,7 +93,7 @@ out=$(/tmp/vix-forged)
 rm -f /tmp/vix-forged
 
 echo "== compiled (compile.vix -> native x86-64) =="
-for t in arith fib collatz logic strings lists loops io; do
+for t in arith fib collatz logic strings lists loops io regress; do
     ./vixen compile.vix tests/compiled/$t.vix /tmp/vix-comp-$t >/dev/null
     /tmp/vix-comp-$t > /tmp/vix-comp-out
     diff /tmp/vix-comp-out tests/compiled/$t.expected >/dev/null || {
@@ -76,6 +110,7 @@ diff /tmp/vix-comp-out tests/compiled/fib.expected >/dev/null || {
 rm -f /tmp/vix-comp-arith /tmp/vix-comp-fib /tmp/vix-comp-collatz \
       /tmp/vix-comp-logic /tmp/vix-comp-exit /tmp/vix-comp-nfib \
       /tmp/vix-comp-strings /tmp/vix-comp-lists /tmp/vix-comp-loops \
-      /tmp/vix-comp-io /tmp/vix-comp-out
+      /tmp/vix-comp-io /tmp/vix-comp-regress \
+      /tmp/vix-comp-out
 
 echo "== all checks passed =="

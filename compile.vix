@@ -107,6 +107,11 @@ fn c_lex(src) {
         if c_is_digit(ch) {
             let start = i
             while i < n and c_is_digit(src[i]) { i += 1 }
+            if i + 1 < n and src[i] == "." and c_is_digit(src[i + 1]) {
+                while i < n and (c_is_digit(src[i]) or src[i] == ".") { i += 1 }
+                c_die("line " + str(line) + ": floats like " + slice(src, start, i) +
+                      " are not compiled yet — the interpreter speaks them fluently")
+            }
             push(toks, {t: "num", v: int(slice(src, start, i)), line: line})
             continue
         }
@@ -182,7 +187,7 @@ fn c_eat(p, kind, val) {
 }
 fn c_expect(p, kind, val, what) {
     if c_eat(p, kind, val) { return true }
-    c_fail(p, "expected " + what + ", got '" + c_peek(p).v + "'")
+    c_fail(p, "expected " + what + ", got '" + str(c_peek(p).v) + "'")
     return false
 }
 fn c_skip_nl(p) {
@@ -325,6 +330,17 @@ fn c_parse_stmt(p) {
             return ["assign", line, t.v, e]
         }
         let e = c_parse_expr(p)
+        if c_at(p, "op", "+=") or c_at(p, "op", "-=") or c_at(p, "op", "*=") or
+           c_at(p, "op", "/=") or c_at(p, "op", "%=") {
+            let opv = p.toks[p.pos].v
+            if e[0] == "index" {
+                c_next(p)
+                c_skip_nl(p)
+                let rhs = c_parse_expr(p)
+                return ["setindex", line, e[2], e[3],
+                        ["binop", line, slice(opv, 0, 1), ["index", line, e[2], e[3]], rhs]]
+            }
+        }
         if c_at(p, "op", "=") {
             if e[0] == "var" {
                 c_next(p)
@@ -532,7 +548,7 @@ fn c_parse_primary(p) {
         c_expect(p, "op", ")", "a closing parenthesis")
         return e
     }
-    c_fail(p, "expected a value, got '" + t.v + "'")
+    c_fail(p, "expected a value, got '" + str(t.v) + "'")
     return ["num", t.line, 0]
 }
 
@@ -702,7 +718,9 @@ fn c_b(n) {
 
 # modrm + displacement for [base + disp]; rsp base gets a SIB byte
 fn c_modrm(reg3, base, disp) {
-    if base == 4 {
+    # rm=100 is the SIB escape no matter what REX.B says: rsp and r12
+    # both need a SIB byte whose base field is 100 (REX.B lifts it to r12)
+    if base == 4 or base == 12 {
         if disp >= -128 and disp <= 127 {
             return c_b(64 + (reg3 % 8) * 8 + 4) + byte(36) + c_b(disp)
         }
@@ -883,6 +901,8 @@ let FNS = {}
 let SLOTS = {}
 let BRK_LABEL = nil
 let CONT_LABEL = nil
+let LET_N = {}
+let SCOPES = []
 
 fn c_slot(name) {
     if name in SLOTS { return SLOTS[name] }
@@ -894,29 +914,81 @@ fn c_add_slot(name) {
     SLOTS[name] = -8 * (n + 1)
 }
 
+# block scoping: each let gets a fresh slot key ("x", "x#2", ...), and a
+# scope stack maps names to the key currently in view. collect and codegen
+# walk statements in the same order, so resetting the counters between the
+# two passes makes them agree on every key.
+fn c_scope_reset() {
+    LET_N = {}
+    SCOPES = [{}]
+}
+
+fn c_scope_push() {
+    push(SCOPES, {})
+}
+
+fn c_scope_pop() {
+    SCOPES = slice(SCOPES, 0, len(SCOPES) - 1)
+}
+
+fn c_declare_internal(name) {
+    let n = 1
+    if name in LET_N { n = LET_N[name] + 1 }
+    LET_N[name] = n
+    let key = name
+    if n > 1 { key = name + "#" + str(n) }
+    if not (key in SLOTS) { c_add_slot(key) }
+    return key
+}
+
+fn c_declare(name) {
+    let key = c_declare_internal(name)
+    SCOPES[len(SCOPES) - 1][name] = key
+    return key
+}
+
+fn c_lookup(name) {
+    let i = len(SCOPES) - 1
+    while i >= 0 {
+        if name in SCOPES[i] { return c_slot(SCOPES[i][name]) }
+        i -= 1
+    }
+    return nil
+}
+
 # count the locals a function body needs
 fn c_collect_slots(stmts) {
     for s in stmts {
         let kind = s[0]
-        if kind == "let" or kind == "assign" {
-            if not (s[2] in SLOTS) { c_add_slot(s[2]) }
-        }
+        if kind == "let" { c_declare(s[2]) }
         if kind == "forin" {
-            if not (s[2] in SLOTS) { c_add_slot(s[2]) }
+            c_declare(s[2])
             if s[3] != nil {
-                if not (s[3] in SLOTS) { c_add_slot(s[3]) }
+                c_declare(s[3])
             }
-            let seq_slot = "_forseq_" + s[2]
-            let idx_slot = "_fori_" + s[2]
-            if not (seq_slot in SLOTS) { c_add_slot(seq_slot) }
-            if not (idx_slot in SLOTS) { c_add_slot(idx_slot) }
+            c_declare_internal("_forseq_" + s[2])
+            c_declare_internal("_fori_" + s[2])
+            c_scope_push()
             c_collect_slots(s[5])
+            c_scope_pop()
         }
         if kind == "if" {
-            for b in s[2] { c_collect_slots(b[1]) }
-            if s[3] != nil { c_collect_slots(s[3]) }
+            for b in s[2] {
+                c_scope_push()
+                c_collect_slots(b[1])
+                c_scope_pop()
+            }
+            if s[3] != nil {
+                c_scope_push()
+                c_collect_slots(s[3])
+                c_scope_pop()
+            }
         }
-        if kind == "while" { c_collect_slots(s[3]) }
+        if kind == "while" {
+            c_scope_push()
+            c_collect_slots(s[3])
+            c_scope_pop()
+        }
     }
 }
 
@@ -947,6 +1019,10 @@ fn c_pop_fail_r12(msg) {
 fn c_gen_expr(e) {
     let kind = e[0]
     if kind == "num" {
+        if e[2] > 4611686018427387903 or e[2] < -4611686018427387903 {
+            c_die("line " + str(e[1]) + ": " + str(e[2]) +
+                  " does not fit a compiled number — they reach ±4611686018427387903 (the interpreter is the home of the full 64 bits)")
+        }
         c_emit(c_mov_imm(R_RAX, c_enc_int(e[2])))
         return
     }
@@ -969,7 +1045,7 @@ fn c_gen_expr(e) {
             c_emit(c_rr(137, R_RAX, R_R15))
             return
         }
-        let off = c_slot(e[2])
+        let off = c_lookup(e[2])
         if off == nil {
             c_die("line " + str(e[1]) + ": unknown variable '" + e[2] +
                   "' — declare it with: let " + e[2] + " = ...")
@@ -1193,13 +1269,19 @@ fn c_gen_call(e) {
 
 fn c_gen_stmt(s) {
     let kind = s[0]
-    if kind == "let" or kind == "assign" {
-        if kind == "assign" and c_slot(s[2]) == nil {
+    if kind == "let" {
+        c_gen_expr(s[3])
+        c_declare(s[2])
+        c_emit(c_store(R_RAX, c_lookup(s[2])))
+        return
+    }
+    if kind == "assign" {
+        if c_lookup(s[2]) == nil {
             c_die("line " + str(s[1]) + ": assignment to unknown variable '" + s[2] +
                   "' — declare it with: let " + s[2] + " = ...")
         }
         c_gen_expr(s[3])
-        c_emit(c_store(R_RAX, c_slot(s[2])))
+        c_emit(c_store(R_RAX, c_lookup(s[2])))
         return
     }
     if kind == "setindex" {
@@ -1229,8 +1311,11 @@ fn c_gen_stmt(s) {
         return
     }
     if kind == "forin" {
-        let seq_slot = "_forseq_" + s[2]
-        let idx_slot = "_fori_" + s[2]
+        c_scope_push()
+        c_declare(s[2])
+        if s[3] != nil { c_declare(s[3]) }
+        let seq_slot = c_declare_internal("_forseq_" + s[2])
+        let idx_slot = c_declare_internal("_fori_" + s[2])
         c_gen_expr(s[4])
         c_emit(c_store(R_RAX, c_slot(seq_slot)))
         c_emit(c_mov_imm(R_RAX, 1))
@@ -1249,10 +1334,10 @@ fn c_gen_stmt(s) {
         c_emit(c_load(R_RAX, c_slot(idx_slot)))
         c_emit(c_rr(137, R_RSI, R_RAX))
         c_call("rt_index")
-        c_emit(c_store(R_RAX, c_slot(s[2])))
+        c_emit(c_store(R_RAX, c_lookup(s[2])))
         if s[3] != nil {
             c_emit(c_load(R_RAX, c_slot(idx_slot)))
-            c_emit(c_store(R_RAX, c_slot(s[3])))
+            c_emit(c_store(R_RAX, c_lookup(s[3])))
         }
         let save_brk = BRK_LABEL
         let save_cont = CONT_LABEL
@@ -1267,6 +1352,7 @@ fn c_gen_stmt(s) {
         c_emit(c_store(R_RAX, c_slot(idx_slot)))
         c_jmp(lstart)
         c_label(lend)
+        c_scope_pop()
         return
     }
     if kind == "exprstmt" {
@@ -1286,12 +1372,16 @@ fn c_gen_stmt(s) {
             let lnext = c_new_label("if_else_")
             c_gen_expr(b[0])
             c_gen_cond_jump(132, lnext)
+            c_scope_push()
             for st in b[1] { c_gen_stmt(st) }
+            c_scope_pop()
             c_jmp(lend)
             c_label(lnext)
         }
         if s[3] != nil {
+            c_scope_push()
             for st in s[3] { c_gen_stmt(st) }
+            c_scope_pop()
         }
         c_label(lend)
         return
@@ -1306,7 +1396,9 @@ fn c_gen_stmt(s) {
         let save_cont = CONT_LABEL
         BRK_LABEL = lend
         CONT_LABEL = lstart
+        c_scope_push()
         for st in s[3] { c_gen_stmt(st) }
+        c_scope_pop()
         BRK_LABEL = save_brk
         CONT_LABEL = save_cont
         c_jmp(lstart)
@@ -1335,8 +1427,11 @@ fn c_gen_fn(node) {
     let body = node[4]
     FNS_NAME = name
     SLOTS = {}
-    for prm in params { c_add_slot(prm) }
+    c_scope_reset()
+    for prm in params { c_declare(prm) }
     c_collect_slots(body)
+    c_scope_reset()
+    for prm in params { c_declare(prm) }
     c_label("fn_" + name)
     c_emit(byte(85))                       # push rbp
     c_emit(c_rr(137, R_RBP, 4))            # mov rbp, rsp
@@ -1532,6 +1627,24 @@ fn c_gen_runtime() {
     c_emit(c_rr(137, R_RSI, R_RBX))
     c_call("rt_putc")
     c_label(lsep)
+    let lq1 = c_new_label("prt_q1_")
+    c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    c_jcc(132, lq1)                        # nil
+    c_emit(c_test_imm8(R_RDI, 1))
+    c_jcc(133, lq1)                        # encoded int/bool
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    c_jcc(133, lq1)
+    c_emit(c_push(R_RCX))
+    c_emit(c_push(R_R8))
+    c_emit(c_push(R_R9))
+    c_emit(c_mov_imm8(R_RDI, 34))          # opening quote
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_putc")
+    c_emit(c_pop(R_R9))
+    c_emit(c_pop(R_R8))
+    c_emit(c_pop(R_RCX))
+    c_label(lq1)
     c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))
     c_emit(c_push(R_RCX))
     c_emit(c_push(R_R8))
@@ -1541,6 +1654,24 @@ fn c_gen_runtime() {
     c_emit(c_pop(R_R9))
     c_emit(c_pop(R_R8))
     c_emit(c_pop(R_RCX))
+    let lq2 = c_new_label("prt_q2_")
+    c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    c_jcc(132, lq2)                        # nil
+    c_emit(c_test_imm8(R_RDI, 1))
+    c_jcc(133, lq2)                        # encoded int/bool
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    c_jcc(133, lq2)
+    c_emit(c_push(R_RCX))
+    c_emit(c_push(R_R8))
+    c_emit(c_push(R_R9))
+    c_emit(c_mov_imm8(R_RDI, 34))          # closing quote
+    c_emit(c_rr(137, R_RSI, R_RBX))
+    c_call("rt_putc")
+    c_emit(c_pop(R_R9))
+    c_emit(c_pop(R_R8))
+    c_emit(c_pop(R_RCX))
+    c_label(lq2)
     c_emit(c_rm_imm(0, R_R9, 1))
     c_jmp(lloop2)
     c_label(lendl)
@@ -1955,9 +2086,16 @@ fn c_gen_runtime() {
     let lidx_e = c_new_label("idx_err_")
     c_jcc(133, lidx_e)
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
-    c_emit(c_rr(133, R_R9, R_R9))
+    let lidx_n = c_new_label("idx_neg_")
+    let lidx_p = c_new_label("idx_pos_")
     let lidx_o = c_new_label("idx_oob_")
-    c_jcc(136, lidx_o)                     # js
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(137, lidx_p)                     # jns
+    c_label(lidx_n)
+    c_emit(c_rr(1, R_R9, R_RCX))           # i += len
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(136, lidx_o)                     # still negative -> fail
+    c_label(lidx_p)
     c_emit(c_rr(57, R_R9, R_RCX))
     c_jcc(141, lidx_o)                     # jge
     c_emit(c_mem_rr(139, R_R8, R_RDI, 24))
@@ -1965,8 +2103,13 @@ fn c_gen_runtime() {
     c_emit(c_ret())
     c_label(lidx_s)
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
+    let lidx_sp = c_new_label("idx_spos_")
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(137, lidx_sp)
+    c_emit(c_rr(1, R_R9, R_RCX))           # i += len
     c_emit(c_rr(133, R_R9, R_R9))
     c_jcc(136, lidx_o)
+    c_label(lidx_sp)
     c_emit(c_rr(57, R_R9, R_RCX))
     c_jcc(141, lidx_o)
     c_emit(c_rr(137, R_R8, R_RDI))
@@ -1991,9 +2134,16 @@ fn c_gen_runtime() {
     c_emit(c_sar1(R_RSI))
     c_emit(c_rr(137, R_R9, R_RSI))
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
-    c_emit(c_rr(133, R_R9, R_R9))
+    let lsi_n = c_new_label("seti_neg_")
+    let lsi_p = c_new_label("seti_pos_")
     let lsi_o = c_new_label("seti_oob_")
-    c_jcc(136, lsi_o)
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(137, lsi_p)                      # jns
+    c_label(lsi_n)
+    c_emit(c_rr(1, R_R9, R_RCX))           # i += len
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(136, lsi_o)                      # still negative -> fail
+    c_label(lsi_p)
     c_emit(c_rr(57, R_R9, R_RCX))
     c_jcc(141, lsi_o)
     c_emit(c_mem_rr(139, R_R8, R_RDI, 24))
@@ -2013,15 +2163,27 @@ fn c_gen_runtime() {
     c_emit(c_rr(137, R_R10, R_RDX))        # b
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8)) # len
     c_emit(c_rr(133, R_R9, R_R9))
-    let lsa = c_new_label("sli_aok_")
-    c_jcc(137, lsa)                        # jns
-    c_emit(c_mov_imm(R_R9, 0))
+    let lsa = c_new_label("sli_aneg_")
+    let lsa2 = c_new_label("sli_aok_")
+    c_jcc(137, lsa2)                       # jns
     c_label(lsa)
-    c_emit(c_rr(57, R_R10, R_RCX))
-    let lsb = c_new_label("sli_bok_")
-    c_jcc(142, lsb)                        # jle
-    c_emit(c_rr(137, R_R10, R_RCX))
+    c_emit(c_rr(1, R_R9, R_RCX))           # a += len
+    c_emit(c_rr(133, R_R9, R_R9))
+    c_jcc(137, lsa2)                       # jns
+    c_emit(c_mov_imm(R_R9, 0))             # still negative -> 0
+    c_label(lsa2)
+    c_emit(c_rr(133, R_R10, R_R10))
+    let lsb = c_new_label("sli_bneg_")
+    let lsb2 = c_new_label("sli_bok_")
+    c_jcc(137, lsb2)                       # jns
     c_label(lsb)
+    c_emit(c_rr(1, R_R10, R_RCX))          # b += len
+    c_label(lsb2)
+    c_emit(c_rr(57, R_R10, R_RCX))
+    let lsb3 = c_new_label("sli_bmax_")
+    c_jcc(142, lsb3)                       # jle
+    c_emit(c_rr(137, R_R10, R_RCX))        # b = min(b, len)
+    c_label(lsb3)
     c_emit(c_rr(137, R_R11, R_R10))
     c_emit(c_rr(41, R_R11, R_R9))          # count
     c_emit(c_rr(133, R_R11, R_R11))
@@ -2113,11 +2275,17 @@ fn c_gen_runtime() {
     c_emit(c_rr(137, R_RAX, R_RDI))
     c_emit(c_ret())
 
-    # rt_contains: rdi = list, rsi = value -> encoded bool
+    # rt_contains: rdi = list/string, rsi = value -> encoded bool
     c_label("rt_contains")
     c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let lclist = c_new_label("cont_list_")
+    c_jcc(132, lclist)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    let lcstr = c_new_label("cont_str_")
     let lce = c_new_label("cont_err_")
-    c_jcc(133, lce)
+    c_jcc(132, lcstr)
+    c_jmp(lce)
+    c_label(lclist)
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
     c_emit(c_mem_rr(139, R_R8, R_RDI, 24))
     c_emit(c_mov_imm(R_R9, 0))
@@ -2145,8 +2313,49 @@ fn c_gen_runtime() {
     c_label(lcf)
     c_emit(c_mov_imm(R_RAX, 1))
     c_emit(c_ret())
+    # string membership: substring search
+    c_label(lcstr)
+    c_emit(c_cmp_mem_imm(R_RSI, 0, 2))
+    c_jcc(133, lce)                        # needle must be a string
+    c_emit(c_mem_rr(139, R_RCX, R_RDI, 8)) # hlen
+    c_emit(c_mem_rr(141, R_R8, R_RDI, 16)) # hay bytes
+    c_emit(c_mem_rr(139, R_RDX, R_RSI, 8)) # nlen
+    c_emit(c_mem_rr(141, R_R11, R_RSI, 16))# needle bytes
+    let lcnf = c_new_label("cont_nf_")
+    let lcout = c_new_label("cont_out_")
+    let lcin = c_new_label("cont_in_")
+    let lcnx = c_new_label("cont_nx_")
+    let lcfound = c_new_label("cont_found_")
+    c_emit(c_rr(57, R_RDX, R_RCX))
+    c_jcc(143, lcnf)                       # nlen > hlen -> not found
+    c_emit(c_mov_imm(R_R9, 0))             # i = 0
+    c_label(lcout)
+    c_emit(c_rr(137, R_RAX, R_RCX))
+    c_emit(c_rr(41, R_RAX, R_RDX))         # limit = hlen - nlen
+    c_emit(c_rr(57, R_R9, R_RAX))
+    c_jcc(143, lcnf)                       # i > limit -> not found
+    c_emit(c_mov_imm(R_R10, 0))            # j = 0
+    c_label(lcin)
+    c_emit(c_rr(57, R_R10, R_RDX))
+    c_jcc(141, lcfound)                    # j >= nlen -> found
+    c_emit(c_lea_midx(R_RAX, R_R8, R_R9, 1))
+    c_emit(c_load_zx8_midx(R_RAX, R_RAX, R_R10, 0))
+    c_emit(c_load_zx8_midx(R_RSI, R_R11, R_R10, 0))
+    c_emit(c_rr(57, R_RAX, R_RSI))
+    c_jcc(133, lcnx)                       # mismatch -> next i
+    c_emit(c_rm_imm(0, R_R10, 1))
+    c_jmp(lcin)
+    c_label(lcnx)
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_jmp(lcout)
+    c_label(lcfound)
+    c_emit(c_mov_imm(R_RAX, 3))
+    c_emit(c_ret())
+    c_label(lcnf)
+    c_emit(c_mov_imm(R_RAX, 1))
+    c_emit(c_ret())
     c_label(lce)
-    c_rt_fail("in wants a list on the right (maps are not compiled yet)")
+    c_rt_fail("in wants a list or string on the right (maps are not compiled yet)")
 
     # rt_int: rdi = number or string -> encoded int
     c_label("rt_int")
@@ -2160,6 +2369,23 @@ fn c_gen_runtime() {
     c_jcc(133, lie)
     c_emit(c_mem_rr(139, R_RSI, R_RDI, 8))  # len
     c_emit(c_mem_rr(141, R_R9, R_RDI, 16))  # bytes
+    let liws = c_new_label("int_ws_")
+    let liwa = c_new_label("int_wsa_")
+    let liwd = c_new_label("int_wsd_")
+    c_label(liws)
+    c_emit(c_rr(133, R_RSI, R_RSI))
+    c_jcc(132, liwd)
+    c_emit(c_load_zx8(R_RDX, R_R9, 0))
+    c_emit(c_cmp8_imm8(R_RDX, 32))
+    c_jcc(132, liwa)                       # space
+    c_emit(c_cmp8_imm8(R_RDX, 9))
+    c_jcc(132, liwa)                       # tab
+    c_jmp(liwd)
+    c_label(liwa)
+    c_emit(c_rm_imm(0, R_R9, 1))
+    c_emit(c_dec(R_RSI))
+    c_jmp(liws)
+    c_label(liwd)
     c_emit(c_rr(133, R_RSI, R_RSI))
     let lib = c_new_label("int_bad_")
     c_jcc(132, lib)
