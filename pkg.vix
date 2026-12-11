@@ -1,0 +1,803 @@
+# pkg.vix — the Vixen package manager, written in Vixen.
+#
+# The core of Vixen needs no package manager — the interpreter, the stdlib and
+# the compiler ship together and build with a single `cc`. This tool is for
+# everything beyond the core: third-party `.vix` libraries and standalone
+# compiled tools. It is optional, separate, and touches nothing in the kernel:
+#
+#     vixen pkg.vix init                     start a project (writes fox.json)
+#     vixen pkg.vix add pixelvulp/fox-args   fetch a git package into fox_modules/
+#     vixen pkg.vix install                  fetch everything fox.json asks for
+#     vixen pkg.vix lock                     pin every package to a commit (fox.lock)
+#     vixen pkg.vix update [name]            move the pins forward
+#     vixen pkg.vix list                     show packages, pins, what is installed
+#     vixen pkg.vix remove <name>            drop a package
+#     vixen pkg.vix build main.vix [-o out]  compile with compile.vix, cached by content
+#     vixen pkg.vix cache                    clear the build cache
+#
+# It is a module fetcher, a lockfile and a build cache — nothing more. There is
+# no registry and no server: a package is a git repository (or a local folder),
+# fetched with the `git` on your machine, because Vixen itself has no network.
+# A compiled program is one static binary — compile.vix folds every imported
+# module into it — so the cache is per-program: a content hash of the script
+# and every transitive module decides whether a rebuild is needed.
+#
+# Layout, all inside your project folder:
+#
+#     fox.json       the manifest: your name + direct dependencies
+#     fox.lock       the lockfile: every package pinned to a commit
+#     fox_modules/   the fetched packages, one folder each
+#     fox_cache/     compiled binaries, keyed by content
+#
+# Convention: run pkg from the project root, and in package code write
+# imports relative to the project root (`import "fox_modules/fox-args/args.vix"
+# as args`) — that resolves the same way on the interpreter and inside
+# compile.vix, which reads import paths from the working directory.
+
+# ---------- small errors and paths ----------
+
+fn fail(msg) {
+    eprint("pkg: " + msg)
+    exit(1)
+}
+
+fn dirname(path) {
+    let i = len(path) - 1
+    while i >= 0 {
+        if path[i] == "/" { return slice(path, 0, i) }
+        i -= 1
+    }
+    return ""
+}
+
+fn basename(path) {
+    let i = len(path) - 1
+    while i >= 0 {
+        if path[i] == "/" { return slice(path, i + 1, len(path)) }
+        i -= 1
+    }
+    return path
+}
+
+fn stem_of(path) {
+    let b = basename(path)
+    if b.ends(".vix") { return slice(b, 0, len(b) - 4) }
+    return b
+}
+
+fn mkdir_p(path) {
+    let acc = ""
+    for p in split(path, "/") {
+        if p == "" { continue }
+        if acc == "" { acc = p } else { acc = acc + "/" + p }
+        if not is_dir(acc) { mkdir(acc) }
+    }
+}
+
+fn rm_rf(path) {
+    if not exists(path) { return }
+    if is_dir(path) {
+        for name in ls(path) {
+            rm_rf(path + "/" + name)
+        }
+    }
+    rm(path)
+}
+
+# ---------- json: the manifest and lockfile format ----------
+
+fn _json_ws(c) {
+    while c.i < len(c.s) {
+        let ch = c.s[c.i]
+        if ch != " " and ch != "\n" and ch != "\t" and ch != "\r" { break }
+        c.i = c.i + 1
+    }
+}
+
+fn _json_hex(c, out) {
+    let hx = 0
+    let k = 0
+    while k < 4 {
+        if c.i + k >= len(c.s) { fail("fox.json: cut-off \\u escape") }
+        let d = find("0123456789abcdef", c.s[c.i + k].lower())
+        if d < 0 { fail("fox.json: bad \\u escape") }
+        hx = hx * 16 + d
+        k += 1
+    }
+    c.i = c.i + 4
+    return out + chr(hx)
+}
+
+fn _json_string(c) {
+    c.i = c.i + 1
+    let out = ""
+    while c.i < len(c.s) {
+        let ch = c.s[c.i]
+        c.i = c.i + 1
+        if ch == "\"" { return out }
+        if ch == "\\" {
+            if c.i >= len(c.s) { break }
+            let e = c.s[c.i]
+            c.i = c.i + 1
+            if e == "n" { out += "\n" }
+            else if e == "t" { out += "\t" }
+            else if e == "r" { out += "\r" }
+            else if e == "b" { out += chr(8) }
+            else if e == "f" { out += chr(12) }
+            else if e == "u" { out = _json_hex(c, out) }
+            else { out += e }
+        } else {
+            out += ch
+        }
+    }
+    fail("fox.json: unterminated string")
+    return ""
+}
+
+fn _json_number(c) {
+    let start = c.i
+    while c.i < len(c.s) {
+        if find("0123456789.eE+-", c.s[c.i]) < 0 { break }
+        c.i = c.i + 1
+    }
+    let tok = slice(c.s, start, c.i)
+    if find(tok, ".") >= 0 or find(tok, "e") >= 0 or find(tok, "E") >= 0 {
+        return float(tok)
+    }
+    return int(tok)
+}
+
+fn _json_array(c) {
+    c.i = c.i + 1
+    let l = []
+    _json_ws(c)
+    if c.i < len(c.s) and c.s[c.i] == "]" { c.i = c.i + 1; return l }
+    while true {
+        l.push(_json_value(c))
+        _json_ws(c)
+        if c.i >= len(c.s) { fail("fox.json: unterminated list") }
+        if c.s[c.i] == "," { c.i = c.i + 1; continue }
+        if c.s[c.i] == "]" { c.i = c.i + 1; return l }
+        fail("fox.json: expected ',' or ']'")
+    }
+}
+
+fn _json_object(c) {
+    c.i = c.i + 1
+    let m = {}
+    _json_ws(c)
+    if c.i < len(c.s) and c.s[c.i] == "}" { c.i = c.i + 1; return m }
+    while true {
+        _json_ws(c)
+        if c.i >= len(c.s) { fail("fox.json: unterminated object") }
+        if c.s[c.i] != "\"" { fail("fox.json: expected a string key") }
+        let k = _json_string(c)
+        _json_ws(c)
+        if c.i >= len(c.s) or c.s[c.i] != ":" { fail("fox.json: expected ':' after a key") }
+        c.i = c.i + 1
+        m[k] = _json_value(c)
+        _json_ws(c)
+        if c.i >= len(c.s) { fail("fox.json: unterminated object") }
+        if c.s[c.i] == "," { c.i = c.i + 1; continue }
+        if c.s[c.i] == "}" { c.i = c.i + 1; return m }
+        fail("fox.json: expected ',' or '}'")
+    }
+}
+
+fn _json_value(c) {
+    _json_ws(c)
+    if c.i >= len(c.s) { fail("fox.json: unexpected end of input") }
+    let ch = c.s[c.i]
+    if ch == "{" { return _json_object(c) }
+    if ch == "[" { return _json_array(c) }
+    if ch == "\"" { return _json_string(c) }
+    if slice(c.s, c.i, c.i + 4) == "true" { c.i = c.i + 4; return true }
+    if slice(c.s, c.i, c.i + 5) == "false" { c.i = c.i + 5; return false }
+    if slice(c.s, c.i, c.i + 4) == "null" { c.i = c.i + 4; return nil }
+    if find("-0123456789", ch) >= 0 { return _json_number(c) }
+    fail("fox.json: unexpected character '" + ch + "'")
+    return nil
+}
+
+fn json_parse(text) {
+    let c = {s: text, i: 0}
+    let v = _json_value(c)
+    _json_ws(c)
+    if c.i != len(c.s) { fail("fox.json: trailing characters at position " + str(c.i)) }
+    return v
+}
+
+fn _json_escape(s) {
+    let out = "\""
+    for ch in s {
+        if ch == "\"" { out += "\\\"" }
+        else if ch == "\\" { out += "\\\\" }
+        else if ch == "\n" { out += "\\n" }
+        else if ch == "\t" { out += "\\t" }
+        else if ch == "\r" { out += "\\r" }
+        else if ord(ch) < 32 {
+            let hexd = "0123456789abcdef"
+            let code = ord(ch)
+            out += "\\u00" + hexd[floor(code / 16)] + hexd[code % 16]
+        }
+        else { out += ch }
+    }
+    return out + "\""
+}
+
+fn json_dump(v) {
+    let t = type(v)
+    if t == "nil" { return "null" }
+    if t == "bool" {
+        if v { return "true" }
+        return "false"
+    }
+    if t == "int" or t == "float" { return str(v) }
+    if t == "str" { return _json_escape(v) }
+    if t == "list" {
+        if len(v) == 0 { return "[]" }
+        let parts = []
+        for x in v { parts.push(json_dump(x)) }
+        return "[" + join(parts, ",") + "]"
+    }
+    if t == "map" {
+        if len(v) == 0 { return "{}" }
+        let parts = []
+        for k in keys(v) { parts.push(_json_escape(k) + ":" + json_dump(v[k])) }
+        return "{" + join(parts, ",") + "}"
+    }
+    fail("cannot write a " + t + " to JSON")
+    return ""
+}
+
+fn json_dump_pretty(v, pad) {
+    let t = type(v)
+    if t == "list" {
+        if len(v) == 0 { return "[]" }
+        let inner = pad + "  "
+        let parts = []
+        for x in v { parts.push(inner + json_dump_pretty(x, inner)) }
+        return "[\n" + join(parts, ",\n") + "\n" + pad + "]"
+    }
+    if t == "map" {
+        if len(v) == 0 { return "{}" }
+        let inner = pad + "  "
+        let parts = []
+        for k in keys(v) {
+            parts.push(inner + _json_escape(k) + ": " + json_dump_pretty(v[k], inner))
+        }
+        return "{\n" + join(parts, ",\n") + "\n" + pad + "}"
+    }
+    return json_dump(v)
+}
+
+# ---------- the manifest and the lock ----------
+
+let MANIFEST = "fox.json"
+let LOCK = "fox.lock"
+let MODDIR = "fox_modules"
+let CACHEDIR = "fox_cache"
+let COMMANDS = ["init", "add", "install", "lock", "update", "list", "remove", "build", "cache", "help", "version"]
+
+fn load_manifest() {
+    if not is_file(MANIFEST) {
+        fail("no " + MANIFEST + " here — start a project with: vixen pkg.vix init")
+    }
+    let m = json_parse(read(MANIFEST))
+    if not has(m, "deps") { m.deps = {} }
+    if not has(m, "name") { m.name = basename(pwd()) }
+    return m
+}
+
+fn save_manifest(m) {
+    write_file(MANIFEST, json_dump_pretty(m, "") + "\n")
+}
+
+fn load_lock() {
+    if is_file(LOCK) {
+        let l = json_parse(read(LOCK))
+        if not has(l, "revs") { l.revs = {} }
+        return l
+    }
+    return {revs: {}}
+}
+
+fn save_lock(l) {
+    write_file(LOCK, json_dump_pretty(l, "") + "\n")
+}
+
+# ---------- fetching: git is the network ----------
+
+fn want_git() {
+    if not run("git --version").ok {
+        fail("git is required to fetch packages — Vixen itself has no network and pkg does not add one")
+    }
+}
+
+fn source_url(source) {
+    if is_dir(source) { return source }
+    if find(source, "://") >= 0 { return source }
+    if source.starts("git@") { return source }
+    let slashes = 0
+    for ch in source {
+        if ch == "/" { slashes += 1 }
+    }
+    if slashes == 1 { return "https://github.com/" + source }
+    fail("cannot interpret source '" + source + "' — use owner/repo, a git URL, or a local folder")
+    return source
+}
+
+fn split_ref(source) {
+    let slash = -1
+    let at = -1
+    let i = 0
+    while i < len(source) {
+        if source[i] == "/" { slash = i }
+        if source[i] == "@" { at = i }
+        i += 1
+    }
+    if at > slash and at > 0 and at < len(source) - 1 {
+        return [slice(source, 0, at), slice(source, at + 1, len(source))]
+    }
+    return [source, nil]
+}
+
+fn current_rev(dir) {
+    let r = run("git -C {dir} rev-parse HEAD")
+    if not r.ok { fail("cannot read the commit of " + dir + ": " + r.err) }
+    return r.out.trim()
+}
+
+fn clone_dep(alias, spec, rev) {
+    let dir = MODDIR + "/" + alias
+    if is_dir(dir) {
+        if rev == nil { return }
+        if current_rev(dir) == rev { return }
+        eprint("pkg: " + alias + " is not at the pinned commit — fetching it again")
+        rm_rf(dir)
+    }
+    let url = source_url(spec.source)
+    mkdir_p(MODDIR)
+    let r = run("git clone --quiet --depth 1 {url} {dir}")
+    if not r.ok {
+        rm_rf(dir)
+        r = run("git clone --quiet {url} {dir}")
+        if not r.ok { fail("git clone failed for " + alias + ": " + r.err) }
+    }
+    if rev != nil {
+        let fr = run("git -C {dir} fetch --quiet --depth 1 origin {rev}")
+        if fr.ok {
+            if not run("git -C {dir} checkout --quiet FETCH_HEAD").ok {
+                fail("cannot check out " + rev + " in " + alias)
+            }
+        } else {
+            rm_rf(dir)
+            let fr2 = run("git clone --quiet {url} {dir}")
+            if not fr2.ok { fail("git clone failed for " + alias + ": " + fr2.err) }
+            if not run("git -C {dir} checkout --quiet {rev}").ok {
+                fail("cannot check out " + rev + " in " + alias)
+            }
+        }
+    }
+}
+
+fn ensure_deps(deps, lock, visited) {
+    for alias in keys(deps) {
+        if alias in visited { continue }
+        push(visited, alias)
+        let spec = deps[alias]
+        let rev = nil
+        if has(lock.revs, alias) { rev = lock.revs[alias] }
+        clone_dep(alias, spec, rev)
+        if not has(lock.revs, alias) {
+            lock.revs[alias] = current_rev(MODDIR + "/" + alias)
+        }
+        let pmfile = MODDIR + "/" + alias + "/" + MANIFEST
+        if is_file(pmfile) {
+            let pm = json_parse(read(pmfile))
+            if has(pm, "deps") { ensure_deps(pm.deps, lock, visited) }
+        }
+    }
+}
+
+# ---------- the import graph ----------
+
+let IDENT_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+
+fn scan_imports(src) {
+    let out = []
+    let last = ""
+    let word = ""
+    let i = 0
+    while i < len(src) {
+        let ch = src[i]
+        if ch == "#" or (ch == "/" and i + 1 < len(src) and src[i + 1] == "/") {
+            while i < len(src) and src[i] != "\n" { i += 1 }
+            continue
+        }
+        if ch == "\"" {
+            let is_import = last == "import" or word == "import"
+            i += 1
+            let path = ""
+            while i < len(src) and src[i] != "\"" {
+                if src[i] == "\\" and i + 1 < len(src) {
+                    i += 1
+                    path += src[i]
+                } else {
+                    path += src[i]
+                }
+                i += 1
+            }
+            i += 1
+            if is_import { push(out, path) }
+            last = ""
+            word = ""
+            continue
+        }
+        if find(IDENT_CHARS, ch) >= 0 {
+            word += ch
+        } else {
+            if len(word) > 0 { last = word }
+            word = ""
+        }
+        i += 1
+    }
+    return out
+}
+
+fn resolve_import(importer, path) {
+    if len(path) > 0 and path[0] == "/" {
+        if exists(path) { return path }
+        fail("import cannot find '" + path + "' (from " + importer + ")")
+    }
+    let dir = dirname(importer)
+    if dir != "" {
+        let cand = dir + "/" + path
+        if exists(cand) { return cand }
+    }
+    if exists(path) { return path }
+    let hint = ""
+    if path.starts(MODDIR + "/") {
+        hint = " — fetch the packages first: vixen pkg.vix install"
+    }
+    fail("import cannot find '" + path + "' (from " + importer + ")" + hint)
+    return path
+}
+
+fn _visit(path, deps, order, state, stack) {
+    if has(state, path) and state[path] == "done" { return }
+    if has(state, path) {
+        let cyc = []
+        let seen = false
+        for p in stack {
+            if p == path { seen = true }
+            if seen { push(cyc, p) }
+        }
+        push(cyc, path)
+        fail("circular import: " + join(cyc, " -> "))
+    }
+    state[path] = "visiting"
+    push(stack, path)
+    let imps = []
+    for p in scan_imports(read(path)) {
+        push(imps, resolve_import(path, p))
+    }
+    deps[path] = imps
+    for imp in imps { _visit(imp, deps, order, state, stack) }
+    pop(stack)
+    state[path] = "done"
+    push(order, path)
+}
+
+fn graph_of(entry) {
+    if not is_file(entry) { fail("no such script: " + entry) }
+    let deps = {}
+    let order = []
+    let state = {}
+    let stack = []
+    _visit(entry, deps, order, state, stack)
+    return {order: order, deps: deps}
+}
+
+# ---------- the build cache ----------
+
+fn content_hash(path) {
+    let src = read(path)
+    let h = 5381
+    for ch in src {
+        h = (h * 33 + ord(ch)) % 2147483647
+    }
+    return str(len(src)) + ":" + str(h)
+}
+
+fn graph_key(order) {
+    let acc = ""
+    for p in order {
+        acc += p + " " + content_hash(p) + "\n"
+    }
+    let h = 5381
+    for ch in acc {
+        h = (h * 33 + ord(ch)) % 2147483647
+    }
+    return str(h)
+}
+
+fn pick_engine() {
+    let home = dirname(program)
+    if is_file("cc1") { return "./cc1" }
+    if home != "" and is_file(home + "/cc1") { return home + "/cc1" }
+    if is_file("vixen") and is_file("compile.vix") { return "./vixen compile.vix" }
+    if home != "" and is_file(home + "/vixen") and is_file(home + "/compile.vix") {
+        return home + "/vixen " + home + "/compile.vix"
+    }
+    if run("command -v vixen").ok { return "vixen compile.vix" }
+    fail("no engine found — build needs cc1, a vixen next to pkg.vix, or vixen on PATH")
+    return "vixen compile.vix"
+}
+
+fn cmd_build(rest) {
+    let script = nil
+    let out = nil
+    let i = 0
+    while i < len(rest) {
+        if rest[i] == "-o" and i + 1 < len(rest) {
+            out = rest[i + 1]
+            i += 2
+        } else {
+            if script == nil { script = rest[i] }
+            i += 1
+        }
+    }
+    if script == nil {
+        fail("build needs a script: vixen pkg.vix build main.vix [-o out]")
+    }
+    if out == nil { out = stem_of(script) }
+    let g = graph_of(script)
+    let key = graph_key(g.order)
+    let cache_path = CACHEDIR + "/" + key
+    if is_file(cache_path) {
+        copy(cache_path, out)
+        chmod(out, 493)
+        let nfiles = len(g.order)
+        print("pkg: " + out + " is fresh (" + str(nfiles) + " files, cache hit " + key + ")")
+        return
+    }
+    let engine = pick_engine()
+    mkdir_p(CACHEDIR)
+    let cmd = engine + " " + script + " " + cache_path
+    let r = run(cmd)
+    if not r.ok {
+        if r.out != "" { eprint(r.out.trim()) }
+        if r.err != "" { eprint(r.err.trim()) }
+        fail("build failed: " + cmd)
+    }
+    copy(cache_path, out)
+    chmod(out, 493)
+    let nfiles = len(g.order)
+    print("pkg: compiled " + str(nfiles) + " files -> " + out + " (cached as " + key + ")")
+}
+
+# ---------- commands ----------
+
+fn ensure_gitignore() {
+    let extra = ""
+    if find(read_or_empty(".gitignore"), MODDIR) < 0 { extra += MODDIR + "\n" }
+    if find(read_or_empty(".gitignore"), CACHEDIR) < 0 { extra += CACHEDIR + "\n" }
+    if extra == "" { return }
+    if is_file(".gitignore") {
+        let txt = read(".gitignore")
+        if len(txt) > 0 and txt[-1] != "\n" { extra = "\n" + extra }
+        append_file(".gitignore", extra)
+    } else {
+        write_file(".gitignore", extra)
+    }
+}
+
+fn read_or_empty(path) {
+    if is_file(path) { return read(path) }
+    return ""
+}
+
+fn cmd_init(rest) {
+    if is_file(MANIFEST) { fail(MANIFEST + " already exists") }
+    let name = basename(pwd())
+    if len(rest) > 0 { name = rest[0] }
+    save_manifest({name: name, deps: {}})
+    ensure_gitignore()
+    print("pkg: created " + MANIFEST + " for '" + name + "'")
+    print("pkg: add a package with: vixen pkg.vix add owner/repo")
+}
+
+fn cmd_add(rest) {
+    if len(rest) < 1 {
+        fail("add needs a source: vixen pkg.vix add owner/repo[@ref] [as alias]")
+    }
+    want_git()
+    let m = load_manifest()
+    let parsed = split_ref(rest[0])
+    let source = parsed[0]
+    let ref = parsed[1]
+    let alias = stem_of(source)
+    let i = 1
+    while i < len(rest) {
+        if rest[i] == "as" and i + 1 < len(rest) {
+            alias = rest[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if has(m.deps, alias) { fail(alias + " is already a dependency — use: vixen pkg.vix update " + alias) }
+    let dir = MODDIR + "/" + alias
+    if is_dir(dir) { fail(dir + " already exists — remove it first: vixen pkg.vix remove " + alias) }
+    clone_dep(alias, {source: source}, nil)
+    if ref != nil {
+        let fr = run("git -C {dir} fetch --quiet --depth 1 origin {ref}")
+        if not fr.ok { fail("cannot fetch " + ref + " for " + alias + ": " + fr.err) }
+        if not run("git -C {dir} checkout --quiet FETCH_HEAD").ok {
+            fail("cannot check out " + ref + " in " + alias)
+        }
+    }
+    let spec = {source: source}
+    if ref != nil { spec.ref = ref }
+    m.deps[alias] = spec
+    let lock = load_lock()
+    let visited = []
+    ensure_deps(m.deps, lock, visited)
+    save_manifest(m)
+    save_lock(lock)
+    let rev = slice(lock.revs[alias], 0, 7)
+    let hint = MODDIR + "/" + alias
+    if is_file(hint + "/" + alias + ".vix") {
+        hint = hint + "/" + alias + ".vix"
+    } else if is_file(dir + "/" + MANIFEST) {
+        let pm = json_parse(read(dir + "/" + MANIFEST))
+        if has(pm, "main") { hint = MODDIR + "/" + alias + "/" + pm.main }
+    }
+    print("pkg: added " + alias + " (" + rev + ")")
+    print("pkg: import it with: import \"" + hint + "\" as " + alias)
+}
+
+fn cmd_install(rest) {
+    want_git()
+    let m = load_manifest()
+    if len(keys(m.deps)) == 0 {
+        print("pkg: nothing to install")
+        return
+    }
+    let lock = load_lock()
+    let visited = []
+    ensure_deps(m.deps, lock, visited)
+    save_lock(lock)
+    let npkgs = len(keys(lock.revs))
+    print("pkg: " + str(npkgs) + " packages ready in " + MODDIR)
+}
+
+fn cmd_lock(rest) {
+    want_git()
+    let m = load_manifest()
+    let lock = {revs: {}}
+    let visited = []
+    ensure_deps(m.deps, lock, visited)
+    save_lock(lock)
+    let npkgs = len(keys(lock.revs))
+    print("pkg: locked " + str(npkgs) + " packages in " + LOCK)
+}
+
+fn cmd_update(rest) {
+    want_git()
+    let m = load_manifest()
+    if len(keys(m.deps)) == 0 { fail("no dependencies to update") }
+    let target = nil
+    if len(rest) > 0 { target = rest[0] }
+    if target != nil and not has(m.deps, target) { fail(target + " is not a dependency") }
+    let lock = load_lock()
+    for alias in keys(m.deps) {
+        if target != nil and alias != target { continue }
+        let dir = MODDIR + "/" + alias
+        if not is_dir(dir) { fail(alias + " is not installed — run: vixen pkg.vix install") }
+        let refname = "HEAD"
+        if has(m.deps[alias], "ref") and m.deps[alias].ref != nil { refname = m.deps[alias].ref }
+        let fr = run("git -C {dir} fetch --quiet --depth 1 origin {refname}")
+        if not fr.ok { fail("git fetch failed for " + alias + ": " + fr.err) }
+        if not run("git -C {dir} checkout --quiet FETCH_HEAD").ok {
+            fail("cannot update " + alias)
+        }
+        lock.revs[alias] = current_rev(dir)
+        print("pkg: " + alias + " -> " + slice(lock.revs[alias], 0, 7))
+    }
+    save_lock(lock)
+}
+
+fn cmd_list(rest) {
+    let m = load_manifest()
+    let lock = load_lock()
+    if len(keys(m.deps)) == 0 {
+        print("no dependencies — add one: vixen pkg.vix add owner/repo")
+        return
+    }
+    for alias in keys(m.deps) {
+        let spec = m.deps[alias]
+        let rev = "-"
+        if has(lock.revs, alias) { rev = slice(lock.revs[alias], 0, 7) }
+        let state = "missing"
+        if is_dir(MODDIR + "/" + alias) { state = "installed" }
+        let refpart = ""
+        if has(spec, "ref") and spec.ref != nil { refpart = "@" + spec.ref }
+        print("  " + alias + "  " + spec.source + refpart + "  " + rev + "  " + state)
+    }
+}
+
+fn cmd_remove(rest) {
+    if len(rest) < 1 { fail("remove needs a name: vixen pkg.vix remove <alias>") }
+    want_git()
+    let m = load_manifest()
+    let alias = rest[0]
+    if not has(m.deps, alias) { fail(alias + " is not a dependency") }
+    del(m.deps, alias)
+    save_manifest(m)
+    if is_dir(MODDIR + "/" + alias) { rm_rf(MODDIR + "/" + alias) }
+    let lock = {revs: {}}
+    let visited = []
+    if len(keys(m.deps)) > 0 { ensure_deps(m.deps, lock, visited) }
+    save_lock(lock)
+    print("pkg: removed " + alias)
+}
+
+fn cmd_cache(rest) {
+    rm_rf(CACHEDIR)
+    print("pkg: cleared " + CACHEDIR)
+}
+
+fn usage() {
+    print("pkg.vix — the Vixen package manager (optional; the core needs none)")
+    print("")
+    print("usage: vixen pkg.vix <command> [args]")
+    print("")
+    print("  init [name]       start a project (writes " + MANIFEST + ")")
+    print("  add <src> [as n]  fetch a git package into " + MODDIR + "/ (owner/repo[@ref], url, or folder)")
+    print("  install           fetch everything " + MANIFEST + " and its packages ask for")
+    print("  lock              pin every package to its current commit (" + LOCK + ")")
+    print("  update [name]     move pins forward to the latest commit")
+    print("  list              show packages, pins, and what is installed")
+    print("  remove <name>     drop a package and its folder")
+    print("  build <s> [-o o]  compile a script with compile.vix, cached by content")
+    print("  cache             clear the build cache (" + CACHEDIR + "/)")
+}
+
+fn main_pkg(argv) {
+    let cmd = argv[0]
+    let rest = []
+    for i in 1..len(argv) {
+        push(rest, argv[i])
+    }
+    if cmd == "init" { cmd_init(rest) }
+    else if cmd == "add" { cmd_add(rest) }
+    else if cmd == "install" { cmd_install(rest) }
+    else if cmd == "lock" { cmd_lock(rest) }
+    else if cmd == "update" { cmd_update(rest) }
+    else if cmd == "list" { cmd_list(rest) }
+    else if cmd == "remove" { cmd_remove(rest) }
+    else if cmd == "build" { cmd_build(rest) }
+    else if cmd == "cache" { cmd_cache(rest) }
+    else { fail("unknown command '" + cmd + "' — try: vixen pkg.vix help") }
+}
+
+# ---------- driver ----------
+#
+# pkg.vix runs as a script (vixen pkg.vix <command> ... or a shebang) and is
+# importable as a library: with no command-shaped first argument nothing runs,
+# so tests and other tools can import its functions. The same pattern
+# compile.vix uses.
+
+if len(args) > 0 and args[0] in COMMANDS {
+    if args[0] == "help" {
+        usage()
+        exit(0)
+    }
+    if args[0] == "version" {
+        print("pkg.vix 0.1 — the Vixen package manager")
+        exit(0)
+    }
+    main_pkg(args)
+}
