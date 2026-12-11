@@ -269,6 +269,9 @@ Strings are immutable UTF-8 text. Escapes: `\n \t \r \0 \e \\ \"` and `\{`
 for a literal brace. A trailing `\` before a line break continues the string
 on the next line.
 
+Strings iterate and index by byte (`s[i]` is one byte, `len(s)` counts bytes),
+so multi-byte UTF-8 characters span several indices.
+
 ```vix
 let s = "Hello, Fox"
 s.upper()  s.lower()  s.trim()          # trim() also takes a charset: s.trim("\n\t")
@@ -282,6 +285,12 @@ join(["a", "b"], "-")                   # "a-b"
 str(42)  int("42")  float("2.5")
 ord("A")  chr(65)
 ```
+
+`int()` on a float that does not fit a 64-bit integer (or NaN/inf) is an error,
+not a silent wrap; `floor`/`ceil`/`round` report the same out-of-range values
+by name. Floats print in the shortest form that round-trips (`str(0.1 + 0.2)`
+is `0.30000000000000004`), and `repr()` escapes control bytes (`\0`, `\e`,
+`\u00xx`) so its output is safe to embed and read back.
 
 ### Interpolation
 
@@ -313,6 +322,10 @@ run("seq 1 100") | run("tail -3") | int()
 Piping a `run()` result carries its `out` text. Piping into `run`/`exec` feeds
 that text to the command's stdin; piping into anything else calls it with the
 text as the first argument.
+
+Pipes bind loosest of all operators — the whole pipe expression is one operand.
+Wrap arithmetic in parentheses: `("12" | int()) + 1` is 13, while
+`"12" | int() + 1` pipes into `int() + 1`.
 
 ## Modules
 

@@ -53,7 +53,7 @@ typedef struct { Obj base; long count, cap; Entry *entries; } Map;
 
 typedef Value (*Builtin)(VM *vm, Value *args, int argc);
 
-typedef struct { Obj base; Builtin fn; Value self; const char *name; int method; } Bound;
+typedef struct { Obj base; Builtin fn; Value closure; Value self; const char *name; int method; } Bound;
 
 struct Env { Obj base; Env *parent; Map vars; };
 
@@ -311,7 +311,10 @@ static void sb_float(SB *sb, double d) {
     if (isnan(d)) { sb_add(sb, "nan"); return; }
     if (isinf(d)) { sb_add(sb, d < 0 ? "-inf" : "inf"); return; }
     char tmp[64];
-    snprintf(tmp, sizeof tmp, "%.14g", d);
+    for (int prec = 15; prec <= 17; prec++) {
+        snprintf(tmp, sizeof tmp, "%.*g", prec, d);
+        if (strtod(tmp, NULL) == d) break;
+    }
     if (!strpbrk(tmp, ".eE")) {
         size_t l = strlen(tmp);
         if (l + 2 < sizeof tmp) { tmp[l] = '.'; tmp[l + 1] = '0'; tmp[l + 2] = 0; }
@@ -322,14 +325,18 @@ static void sb_float(SB *sb, double d) {
 static void sb_quoted(SB *sb, Str *s) {
     sb_addc(sb, '"');
     for (long i = 0; i < s->len; i++) {
-        char c = s->chars[i];
+        unsigned char c = (unsigned char)s->chars[i];
         switch (c) {
             case '\n': sb_add(sb, "\\n"); break;
             case '\t': sb_add(sb, "\\t"); break;
             case '\r': sb_add(sb, "\\r"); break;
+            case 0: sb_add(sb, "\\0"); break;
+            case 27: sb_add(sb, "\\e"); break;
             case '"': sb_add(sb, "\\\""); break;
             case '\\': sb_add(sb, "\\\\"); break;
-            default: sb_addc(sb, c);
+            default:
+                if (c < 0x20 || c == 127) sb_fmt(sb, "\\u%04x", c);
+                else sb_addc(sb, (char)c);
         }
     }
     sb_addc(sb, '"');
@@ -439,6 +446,7 @@ VM *vm_new(void) {
     VM *vm = xmalloc(sizeof(VM));
     memset(vm, 0, sizeof(VM));
     vm->arena = xmalloc(sizeof(Arena));
+    vm->arena->head = NULL;
     vm->globals = env_new(vm, NULL);
     vm->imports = map_new(vm);
     return vm;
@@ -1668,9 +1676,18 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
             }
             if (obj.t == V_STR || obj.t == V_LIST || obj.t == V_MAP) {
                 Value *b = env_find(vm->globals, n->name);
-                if (b && b->t == V_BOUND) {
+                if (b && (b->t == V_BOUND || b->t == V_FN)) {
                     Bound *nb = arena_alloc(vm->arena, sizeof(Bound));
-                    *nb = *as_bound(*b);
+                    if (b->t == V_BOUND) {
+                        *nb = *as_bound(*b);
+                    } else {
+                        nb->base.t = V_BOUND;
+                        nb->fn = NULL;
+                        nb->closure = *b;
+                        nb->name = n->name;
+                        nb->self = v_nil();
+                        nb->method = 0;
+                    }
                     nb->self = obj;
                     nb->method = 1;
                     return v_obj(V_BOUND, nb);
@@ -1765,7 +1782,8 @@ static Value call_value(VM *vm, Value callee, Value *args, int argc) {
             Value *args2 = arena_alloc(vm->arena, (size_t)(argc + 1) * sizeof(Value));
             args2[0] = b->self;
             for (int i = 0; i < argc; i++) args2[i + 1] = args[i];
-            return b->fn(vm, args2, argc + 1);
+            if (b->fn) return b->fn(vm, args2, argc + 1);
+            return call_value(vm, b->closure, args2, argc + 1);
         }
         return b->fn(vm, args, argc);
     }
@@ -2266,7 +2284,12 @@ static Value b_int(VM *vm, Value *args, int argc) {
     need_args(vm, argc, 1, 1, "int");
     Value v = args[0];
     if (v.t == V_INT) return v;
-    if (v.t == V_FLOAT) return v_int((long long)v.as.d);
+    if (v.t == V_FLOAT) {
+        double d = v.as.d;
+        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+            vix_err(vm, vm->line, "int() cannot convert %g — it does not fit a 64-bit integer", d);
+        return v_int((long long)d);
+    }
     if (v.t == V_BOOL) return v_int(v.as.b);
     if (v.t == V_STR) {
         Str *s = as_str(v);
@@ -2968,15 +2991,13 @@ static Value b_apply(VM *vm, Value *args, int argc) {
     if (vm->depth >= MAX_DEPTH) vix_err(vm, vm->line, "too much recursion");
     Value *tmp = NULL;
     if (l->count) {
-        tmp = malloc((size_t)l->count * sizeof(Value));
-        if (!tmp) vix_err(vm, vm->line, "out of memory");
+        tmp = arena_alloc(vm->arena, (size_t)l->count * sizeof(Value));
         memcpy(tmp, l->items, (size_t)l->count * sizeof(Value));
     }
     int n = (int)l->count;
     vm->depth++;
     Value out = call_value(vm, args[0], tmp, n);
     vm->depth--;
-    free(tmp);
     return out;
 }
 
@@ -3031,6 +3052,7 @@ static void register_builtins(VM *vm) {
         Bound *b = arena_alloc(vm->arena, sizeof(Bound));
         b->base.t = V_BOUND;
         b->fn = BUILTINS[i].fn;
+        b->closure = v_nil();
         b->self = v_nil();
         b->name = BUILTINS[i].name;
         b->method = 0;
