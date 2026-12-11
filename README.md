@@ -1,12 +1,9 @@
 # Vixen 🦊
 
 ```
-     /\___/\
-    ( o o  )
-    (  =^=  )
-     (      )
-      (     )
-       ""  ""
+  /\_/\
+ ( o.o )
+  >   <
 ```
 
 **Vixen** is a small, friendly scripting language — named after the Latin word
