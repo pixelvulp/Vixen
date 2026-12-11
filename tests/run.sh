@@ -93,7 +93,7 @@ out=$(/tmp/vix-forged)
 rm -f /tmp/vix-forged
 
 echo "== compiled (compile.vix -> native x86-64) =="
-for t in arith fib collatz logic strings lists loops io regress; do
+for t in arith fib collatz logic strings lists loops maps io regress shadow; do
     ./vixen compile.vix tests/compiled/$t.vix /tmp/vix-comp-$t >/dev/null
     /tmp/vix-comp-$t > /tmp/vix-comp-out
     diff /tmp/vix-comp-out tests/compiled/$t.expected >/dev/null || {
@@ -110,7 +110,16 @@ diff /tmp/vix-comp-out tests/compiled/fib.expected >/dev/null || {
 rm -f /tmp/vix-comp-arith /tmp/vix-comp-fib /tmp/vix-comp-collatz \
       /tmp/vix-comp-logic /tmp/vix-comp-exit /tmp/vix-comp-nfib \
       /tmp/vix-comp-strings /tmp/vix-comp-lists /tmp/vix-comp-loops \
+      /tmp/vix-comp-maps /tmp/vix-comp-shadow \
       /tmp/vix-comp-io /tmp/vix-comp-regress \
       /tmp/vix-comp-out
+
+echo "== bootstrap (compile.vix compiles itself, cc1 compiles a program) =="
+./vixen --native compile.vix compile.vix ./cc1-boot >/dev/null
+./cc1-boot tests/compiled/fib.vix ./cc1-boot-fib >/dev/null
+./cc1-boot-fib > /tmp/vix-cc1-out
+diff /tmp/vix-cc1-out tests/compiled/fib.expected >/dev/null || {
+    echo "bootstrap self-compile failed"; exit 1; }
+rm -f ./cc1-boot ./cc1-boot-fib /tmp/vix-cc1-out
 
 echo "== all checks passed =="
