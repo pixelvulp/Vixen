@@ -9,7 +9,7 @@ echo "== unit tests =="
 ./vixen tests/all.vix
 
 echo "== package manager =="
-./vixen tests/pkg.vix
+./vixen tests/vulpix.vix
 
 echo "== smoke checks =="
 out=$(./vixen -e 'print("fox", 1 + 2)')

@@ -134,7 +134,7 @@ vixen: backup.vix:5: undefined variable 'nmae' (declare it with: let nmae = ...)
 ## Documentation
 
 - [docs/REFERENCE.md](docs/REFERENCE.md) — the full language reference
-- [docs/PACKAGES.md](docs/PACKAGES.md) — the optional package manager (`pkg.vix`)
+- [docs/VULPIX.md](docs/VULPIX.md) — the optional package manager (`vulpix.vix`)
 - [examples/](examples/) — runnable scripts, from FizzBuzz to a backup tool
 - [tests/all.vix](tests/all.vix) — the executable test suite
 
@@ -229,7 +229,7 @@ stdlib.vix         the standard library, written in Vixen (runs on the kernel)
 compile.vix        the Vixen compiler: source -> native x86-64, in pure Vixen
 elf.vix            the shared emitter: byte builders + ELF64 layout
 forge.vix          forges standalone ELF64 executables from pure Vixen
-pkg.vix            the optional package manager: fetch, pin, build (docs/PACKAGES.md)
+vulpix.vix         the optional package manager: fetch, pin, build (docs/VULPIX.md)
 examples/          runnable example scripts
 tests/             test suite (tests/compiled/ exercises the compiler)
 docs/REFERENCE.md  language reference

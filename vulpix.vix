@@ -1,19 +1,19 @@
-# pkg.vix — the Vixen package manager, written in Vixen.
+# vulpix.vix — the Vixen package manager, written in Vixen.
 #
 # The core of Vixen needs no package manager — the interpreter, the stdlib and
 # the compiler ship together and build with a single `cc`. This tool is for
 # everything beyond the core: third-party `.vix` libraries and standalone
 # compiled tools. It is optional, separate, and touches nothing in the kernel:
 #
-#     vixen pkg.vix init                     start a project (writes fox.json)
-#     vixen pkg.vix add pixelvulp/fox-args   fetch a git package into fox_modules/
-#     vixen pkg.vix install                  fetch everything fox.json asks for
-#     vixen pkg.vix lock                     pin every package to a commit (fox.lock)
-#     vixen pkg.vix update [name]            move the pins forward
-#     vixen pkg.vix list                     show packages, pins, what is installed
-#     vixen pkg.vix remove <name>            drop a package
-#     vixen pkg.vix build main.vix [-o out]  compile with compile.vix, cached by content
-#     vixen pkg.vix cache                    clear the build cache
+#     vixen vulpix.vix init                     start a project (writes vulpix.json)
+#     vixen vulpix.vix add pixelvulp/fox-args   fetch a git package into vulpix_modules/
+#     vixen vulpix.vix install                  fetch everything vulpix.json asks for
+#     vixen vulpix.vix lock                     pin every package to a commit (vulpix.lock)
+#     vixen vulpix.vix update [name]            move the pins forward
+#     vixen vulpix.vix list                     show packages, pins, what is installed
+#     vixen vulpix.vix remove <name>            drop a package
+#     vixen vulpix.vix build main.vix [-o out]  compile with compile.vix, cached by content
+#     vixen vulpix.vix cache                    clear the build cache
 #
 # It is a module fetcher, a lockfile and a build cache — nothing more. There is
 # no registry and no server: a package is a git repository (or a local folder),
@@ -24,20 +24,20 @@
 #
 # Layout, all inside your project folder:
 #
-#     fox.json       the manifest: your name + direct dependencies
-#     fox.lock       the lockfile: every package pinned to a commit
-#     fox_modules/   the fetched packages, one folder each
-#     fox_cache/     compiled binaries, keyed by content
+#     vulpix.json       the manifest: your name + direct dependencies
+#     vulpix.lock       the lockfile: every package pinned to a commit
+#     vulpix_modules/   the fetched packages, one folder each
+#     vulpix_cache/     compiled binaries, keyed by content
 #
-# Convention: run pkg from the project root, and in package code write
-# imports relative to the project root (`import "fox_modules/fox-args/args.vix"
+# Convention: run vulpix from the project root, and in package code write
+# imports relative to the project root (`import "vulpix_modules/fox-args/args.vix"
 # as args`) — that resolves the same way on the interpreter and inside
 # compile.vix, which reads import paths from the working directory.
 
 # ---------- small errors and paths ----------
 
 fn fail(msg) {
-    eprint("pkg: " + msg)
+    eprint("vulpix: " + msg)
     exit(1)
 }
 
@@ -98,9 +98,9 @@ fn _json_hex(c, out) {
     let hx = 0
     let k = 0
     while k < 4 {
-        if c.i + k >= len(c.s) { fail("fox.json: cut-off \\u escape") }
+        if c.i + k >= len(c.s) { fail("vulpix.json: cut-off \\u escape") }
         let d = find("0123456789abcdef", c.s[c.i + k].lower())
-        if d < 0 { fail("fox.json: bad \\u escape") }
+        if d < 0 { fail("vulpix.json: bad \\u escape") }
         hx = hx * 16 + d
         k += 1
     }
@@ -130,7 +130,7 @@ fn _json_string(c) {
             out += ch
         }
     }
-    fail("fox.json: unterminated string")
+    fail("vulpix.json: unterminated string")
     return ""
 }
 
@@ -155,10 +155,10 @@ fn _json_array(c) {
     while true {
         l.push(_json_value(c))
         _json_ws(c)
-        if c.i >= len(c.s) { fail("fox.json: unterminated list") }
+        if c.i >= len(c.s) { fail("vulpix.json: unterminated list") }
         if c.s[c.i] == "," { c.i = c.i + 1; continue }
         if c.s[c.i] == "]" { c.i = c.i + 1; return l }
-        fail("fox.json: expected ',' or ']'")
+        fail("vulpix.json: expected ',' or ']'")
     }
 }
 
@@ -169,24 +169,24 @@ fn _json_object(c) {
     if c.i < len(c.s) and c.s[c.i] == "}" { c.i = c.i + 1; return m }
     while true {
         _json_ws(c)
-        if c.i >= len(c.s) { fail("fox.json: unterminated object") }
-        if c.s[c.i] != "\"" { fail("fox.json: expected a string key") }
+        if c.i >= len(c.s) { fail("vulpix.json: unterminated object") }
+        if c.s[c.i] != "\"" { fail("vulpix.json: expected a string key") }
         let k = _json_string(c)
         _json_ws(c)
-        if c.i >= len(c.s) or c.s[c.i] != ":" { fail("fox.json: expected ':' after a key") }
+        if c.i >= len(c.s) or c.s[c.i] != ":" { fail("vulpix.json: expected ':' after a key") }
         c.i = c.i + 1
         m[k] = _json_value(c)
         _json_ws(c)
-        if c.i >= len(c.s) { fail("fox.json: unterminated object") }
+        if c.i >= len(c.s) { fail("vulpix.json: unterminated object") }
         if c.s[c.i] == "," { c.i = c.i + 1; continue }
         if c.s[c.i] == "}" { c.i = c.i + 1; return m }
-        fail("fox.json: expected ',' or '}'")
+        fail("vulpix.json: expected ',' or '}'")
     }
 }
 
 fn _json_value(c) {
     _json_ws(c)
-    if c.i >= len(c.s) { fail("fox.json: unexpected end of input") }
+    if c.i >= len(c.s) { fail("vulpix.json: unexpected end of input") }
     let ch = c.s[c.i]
     if ch == "{" { return _json_object(c) }
     if ch == "[" { return _json_array(c) }
@@ -195,7 +195,7 @@ fn _json_value(c) {
     if slice(c.s, c.i, c.i + 5) == "false" { c.i = c.i + 5; return false }
     if slice(c.s, c.i, c.i + 4) == "null" { c.i = c.i + 4; return nil }
     if find("-0123456789", ch) >= 0 { return _json_number(c) }
-    fail("fox.json: unexpected character '" + ch + "'")
+    fail("vulpix.json: unexpected character '" + ch + "'")
     return nil
 }
 
@@ -203,7 +203,7 @@ fn json_parse(text) {
     let c = {s: text, i: 0}
     let v = _json_value(c)
     _json_ws(c)
-    if c.i != len(c.s) { fail("fox.json: trailing characters at position " + str(c.i)) }
+    if c.i != len(c.s) { fail("vulpix.json: trailing characters at position " + str(c.i)) }
     return v
 }
 
@@ -273,15 +273,15 @@ fn json_dump_pretty(v, pad) {
 
 # ---------- the manifest and the lock ----------
 
-let MANIFEST = "fox.json"
-let LOCK = "fox.lock"
-let MODDIR = "fox_modules"
-let CACHEDIR = "fox_cache"
+let MANIFEST = "vulpix.json"
+let LOCK = "vulpix.lock"
+let MODDIR = "vulpix_modules"
+let CACHEDIR = "vulpix_cache"
 let COMMANDS = ["init", "add", "install", "lock", "update", "list", "remove", "build", "cache", "help", "version"]
 
 fn load_manifest() {
     if not is_file(MANIFEST) {
-        fail("no " + MANIFEST + " here — start a project with: vixen pkg.vix init")
+        fail("no " + MANIFEST + " here — start a project with: vixen vulpix.vix init")
     }
     let m = json_parse(read(MANIFEST))
     if not has(m, "deps") { m.deps = {} }
@@ -310,7 +310,7 @@ fn save_lock(l) {
 
 fn want_git() {
     if not run("git --version").ok {
-        fail("git is required to fetch packages — Vixen itself has no network and pkg does not add one")
+        fail("git is required to fetch packages — Vixen itself has no network and vulpix does not add one")
     }
 }
 
@@ -353,7 +353,7 @@ fn clone_dep(alias, spec, rev) {
     if is_dir(dir) {
         if rev == nil { return }
         if current_rev(dir) == rev { return }
-        eprint("pkg: " + alias + " is not at the pinned commit — fetching it again")
+        eprint("vulpix: " + alias + " is not at the pinned commit — fetching it again")
         rm_rf(dir)
     }
     let url = source_url(spec.source)
@@ -458,7 +458,7 @@ fn resolve_import(importer, path) {
     if exists(path) { return path }
     let hint = ""
     if path.starts(MODDIR + "/") {
-        hint = " — fetch the packages first: vixen pkg.vix install"
+        hint = " — fetch the packages first: vixen vulpix.vix install"
     }
     fail("import cannot find '" + path + "' (from " + importer + ")" + hint)
     return path
@@ -531,7 +531,7 @@ fn pick_engine() {
         return home + "/vixen " + home + "/compile.vix"
     }
     if run("command -v vixen").ok { return "vixen compile.vix" }
-    fail("no engine found — build needs cc1, a vixen next to pkg.vix, or vixen on PATH")
+    fail("no engine found — build needs cc1, a vixen next to vulpix.vix, or vixen on PATH")
     return "vixen compile.vix"
 }
 
@@ -549,7 +549,7 @@ fn cmd_build(rest) {
         }
     }
     if script == nil {
-        fail("build needs a script: vixen pkg.vix build main.vix [-o out]")
+        fail("build needs a script: vixen vulpix.vix build main.vix [-o out]")
     }
     if out == nil { out = stem_of(script) }
     let g = graph_of(script)
@@ -559,7 +559,7 @@ fn cmd_build(rest) {
         copy(cache_path, out)
         chmod(out, 493)
         let nfiles = len(g.order)
-        print("pkg: " + out + " is fresh (" + str(nfiles) + " files, cache hit " + key + ")")
+        print("vulpix: " + out + " is fresh (" + str(nfiles) + " files, cache hit " + key + ")")
         return
     }
     let engine = pick_engine()
@@ -574,7 +574,7 @@ fn cmd_build(rest) {
     copy(cache_path, out)
     chmod(out, 493)
     let nfiles = len(g.order)
-    print("pkg: compiled " + str(nfiles) + " files -> " + out + " (cached as " + key + ")")
+    print("vulpix: compiled " + str(nfiles) + " files -> " + out + " (cached as " + key + ")")
 }
 
 # ---------- commands ----------
@@ -604,13 +604,13 @@ fn cmd_init(rest) {
     if len(rest) > 0 { name = rest[0] }
     save_manifest({name: name, deps: {}})
     ensure_gitignore()
-    print("pkg: created " + MANIFEST + " for '" + name + "'")
-    print("pkg: add a package with: vixen pkg.vix add owner/repo")
+    print("vulpix: created " + MANIFEST + " for '" + name + "'")
+    print("vulpix: add a package with: vixen vulpix.vix add owner/repo")
 }
 
 fn cmd_add(rest) {
     if len(rest) < 1 {
-        fail("add needs a source: vixen pkg.vix add owner/repo[@ref] [as alias]")
+        fail("add needs a source: vixen vulpix.vix add owner/repo[@ref] [as alias]")
     }
     want_git()
     let m = load_manifest()
@@ -627,9 +627,9 @@ fn cmd_add(rest) {
             i += 1
         }
     }
-    if has(m.deps, alias) { fail(alias + " is already a dependency — use: vixen pkg.vix update " + alias) }
+    if has(m.deps, alias) { fail(alias + " is already a dependency — use: vixen vulpix.vix update " + alias) }
     let dir = MODDIR + "/" + alias
-    if is_dir(dir) { fail(dir + " already exists — remove it first: vixen pkg.vix remove " + alias) }
+    if is_dir(dir) { fail(dir + " already exists — remove it first: vixen vulpix.vix remove " + alias) }
     clone_dep(alias, {source: source}, nil)
     if ref != nil {
         let fr = run("git -C {dir} fetch --quiet --depth 1 origin {ref}")
@@ -654,15 +654,15 @@ fn cmd_add(rest) {
         let pm = json_parse(read(dir + "/" + MANIFEST))
         if has(pm, "main") { hint = MODDIR + "/" + alias + "/" + pm.main }
     }
-    print("pkg: added " + alias + " (" + rev + ")")
-    print("pkg: import it with: import \"" + hint + "\" as " + alias)
+    print("vulpix: added " + alias + " (" + rev + ")")
+    print("vulpix: import it with: import \"" + hint + "\" as " + alias)
 }
 
 fn cmd_install(rest) {
     want_git()
     let m = load_manifest()
     if len(keys(m.deps)) == 0 {
-        print("pkg: nothing to install")
+        print("vulpix: nothing to install")
         return
     }
     let lock = load_lock()
@@ -670,7 +670,7 @@ fn cmd_install(rest) {
     ensure_deps(m.deps, lock, visited)
     save_lock(lock)
     let npkgs = len(keys(lock.revs))
-    print("pkg: " + str(npkgs) + " packages ready in " + MODDIR)
+    print("vulpix: " + str(npkgs) + " packages ready in " + MODDIR)
 }
 
 fn cmd_lock(rest) {
@@ -681,7 +681,7 @@ fn cmd_lock(rest) {
     ensure_deps(m.deps, lock, visited)
     save_lock(lock)
     let npkgs = len(keys(lock.revs))
-    print("pkg: locked " + str(npkgs) + " packages in " + LOCK)
+    print("vulpix: locked " + str(npkgs) + " packages in " + LOCK)
 }
 
 fn cmd_update(rest) {
@@ -695,7 +695,7 @@ fn cmd_update(rest) {
     for alias in keys(m.deps) {
         if target != nil and alias != target { continue }
         let dir = MODDIR + "/" + alias
-        if not is_dir(dir) { fail(alias + " is not installed — run: vixen pkg.vix install") }
+        if not is_dir(dir) { fail(alias + " is not installed — run: vixen vulpix.vix install") }
         let refname = "HEAD"
         if has(m.deps[alias], "ref") and m.deps[alias].ref != nil { refname = m.deps[alias].ref }
         let fr = run("git -C {dir} fetch --quiet --depth 1 origin {refname}")
@@ -704,7 +704,7 @@ fn cmd_update(rest) {
             fail("cannot update " + alias)
         }
         lock.revs[alias] = current_rev(dir)
-        print("pkg: " + alias + " -> " + slice(lock.revs[alias], 0, 7))
+        print("vulpix: " + alias + " -> " + slice(lock.revs[alias], 0, 7))
     }
     save_lock(lock)
 }
@@ -713,7 +713,7 @@ fn cmd_list(rest) {
     let m = load_manifest()
     let lock = load_lock()
     if len(keys(m.deps)) == 0 {
-        print("no dependencies — add one: vixen pkg.vix add owner/repo")
+        print("no dependencies — add one: vixen vulpix.vix add owner/repo")
         return
     }
     for alias in keys(m.deps) {
@@ -729,7 +729,7 @@ fn cmd_list(rest) {
 }
 
 fn cmd_remove(rest) {
-    if len(rest) < 1 { fail("remove needs a name: vixen pkg.vix remove <alias>") }
+    if len(rest) < 1 { fail("remove needs a name: vixen vulpix.vix remove <alias>") }
     want_git()
     let m = load_manifest()
     let alias = rest[0]
@@ -741,18 +741,18 @@ fn cmd_remove(rest) {
     let visited = []
     if len(keys(m.deps)) > 0 { ensure_deps(m.deps, lock, visited) }
     save_lock(lock)
-    print("pkg: removed " + alias)
+    print("vulpix: removed " + alias)
 }
 
 fn cmd_cache(rest) {
     rm_rf(CACHEDIR)
-    print("pkg: cleared " + CACHEDIR)
+    print("vulpix: cleared " + CACHEDIR)
 }
 
 fn usage() {
-    print("pkg.vix — the Vixen package manager (optional; the core needs none)")
+    print("vulpix.vix — the Vixen package manager (optional; the core needs none)")
     print("")
-    print("usage: vixen pkg.vix <command> [args]")
+    print("usage: vixen vulpix.vix <command> [args]")
     print("")
     print("  init [name]       start a project (writes " + MANIFEST + ")")
     print("  add <src> [as n]  fetch a git package into " + MODDIR + "/ (owner/repo[@ref], url, or folder)")
@@ -765,7 +765,7 @@ fn usage() {
     print("  cache             clear the build cache (" + CACHEDIR + "/)")
 }
 
-fn main_pkg(argv) {
+fn main_vulpix(argv) {
     let cmd = argv[0]
     let rest = []
     for i in 1..len(argv) {
@@ -780,12 +780,12 @@ fn main_pkg(argv) {
     else if cmd == "remove" { cmd_remove(rest) }
     else if cmd == "build" { cmd_build(rest) }
     else if cmd == "cache" { cmd_cache(rest) }
-    else { fail("unknown command '" + cmd + "' — try: vixen pkg.vix help") }
+    else { fail("unknown command '" + cmd + "' — try: vixen vulpix.vix help") }
 }
 
 # ---------- driver ----------
 #
-# pkg.vix runs as a script (vixen pkg.vix <command> ... or a shebang) and is
+# vulpix.vix runs as a script (vixen vulpix.vix <command> ... or a shebang) and is
 # importable as a library: with no command-shaped first argument nothing runs,
 # so tests and other tools can import its functions. The same pattern
 # compile.vix uses.
@@ -796,8 +796,8 @@ if len(args) > 0 and args[0] in COMMANDS {
         exit(0)
     }
     if args[0] == "version" {
-        print("pkg.vix 0.1 — the Vixen package manager")
+        print("vulpix.vix 0.1 — the Vixen package manager")
         exit(0)
     }
-    main_pkg(args)
+    main_vulpix(args)
 }
