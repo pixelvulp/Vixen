@@ -120,6 +120,20 @@ echo "== bootstrap (compile.vix compiles itself, cc1 compiles a program) =="
 ./cc1-boot-fib > /tmp/vix-cc1-out
 diff /tmp/vix-cc1-out tests/compiled/fib.expected >/dev/null || {
     echo "bootstrap self-compile failed"; exit 1; }
-rm -f ./cc1-boot ./cc1-boot-fib /tmp/vix-cc1-out
+
+echo "== selfhost (cc1 compiles vixen.vix: the interpreter itself in pure Vixen) =="
+./cc1-boot vixen.vix ./vixen-selfhost >/dev/null
+./vixen-selfhost tests/compiled/selfhost.vix > /tmp/vix-sh-out
+diff /tmp/vix-sh-out tests/compiled/selfhost.expected >/dev/null || {
+    echo "selfhost interpreter failed"; exit 1; }
+./vixen-selfhost compile.vix tests/compiled/fib.vix ./vix-sh-fib >/dev/null
+./vix-sh-fib > /tmp/vix-sh-out
+diff /tmp/vix-sh-out tests/compiled/fib.expected >/dev/null || {
+    echo "selfhost compile chain failed"; exit 1; }
+./cc1-boot compile.vix ./cc2-boot >/dev/null
+cmp -s ./cc1-boot ./cc2-boot || {
+    echo "self-compile fixed point differs"; exit 1; }
+rm -f ./cc1-boot ./cc2-boot ./cc1-boot-fib ./vixen-selfhost ./vix-sh-fib \
+      /tmp/vix-cc1-out /tmp/vix-sh-out
 
 echo "== all checks passed =="

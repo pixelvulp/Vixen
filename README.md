@@ -206,8 +206,21 @@ Vixen's goal is to need no other language — not even C, forever. The path:
    ./cc1 program.vix program                    # cc1 compiles programs — no vixen in sight
    ```
 
-   The last milestone on the road: `compile.vix` compiling `vixen.vix`,
-   and Vixen building Vixen end to end.
+5. **Vixen builds Vixen** ✅ — the loop is closed: the compiler compiles the
+   interpreter, and the compiled interpreter runs scripts and even the
+   compiler itself. Every step past the first is pure Vixen on pure Vixen:
+
+   ```sh
+   vixen --native compile.vix compile.vix cc1   # the C kernel bootstraps cc1
+   ./cc1 compile.vix cc2                        # cc1 rebuilds itself — byte-identical
+   ./cc1 vixen.vix vixen-native                 # cc1 compiles the interpreter
+   ./vixen-native script.vix                    # scripts run with no vixen.c in sight
+   ./vixen-native compile.vix prog.vix prog     # it even runs the compiler
+   ```
+
+   Compiled binaries carry a fixed memory arena and no float support, and
+   booleans print as `1` / `0` — see docs/REFERENCE.md for the exact
+   differences from the interpreted kernel.
 
 ## Project layout
 
@@ -232,10 +245,10 @@ and it is self-hosted: the interpreter and the standard library are written
 in Vixen itself — and there is a compiler, `compile.vix`, also in Vixen,
 that turns the tagged-value core of the language (numbers, strings, lists,
 maps, dot access, `import`, loops, functions, file I/O) into native machine
-code — and compiles itself: `vixen --native compile.vix compile.vix cc1`
-builds a compiler binary that compiles programs with no vixen in sight.
-Roadmap ideas: `del(m, k)` in the compiler, richer module metadata,
-pipeline sugar for lists.
+code. It compiles itself, and it compiles **the interpreter**: `./cc1
+vixen.vix vixen-native` produces a working Vixen interpreter built by a
+compiler built by the compiler — pure Vixen all the way down, with `vixen.c`
+reduced to the boot ROM.
 
 ## License
 

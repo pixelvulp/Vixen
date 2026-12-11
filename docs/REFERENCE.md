@@ -122,6 +122,24 @@ vixen --native compile.vix compile.vix cc1   # the fast path
 same compiler on the same semantics, just slower: a fox interpreting a fox
 interpreting a fox.
 
+And the loop closes: `cc1` compiles `vixen.vix` itself, producing
+`vixen-native` — a working Vixen interpreter with no `vixen.c` in sight. It
+runs scripts (top-level code, `fn` definitions, maps, closures, file I/O)
+and can even run `compile.vix` to compile more programs:
+
+```sh
+./cc1 compile.vix cc2                        # byte-identical to cc1
+./cc1 vixen.vix vixen-native                 # the interpreter, compiled
+./vixen-native script.vix                    # scripts run on pure Vixen
+./vixen-native compile.vix prog.vix prog     # it runs the compiler too
+```
+
+The compiled interpreter's kernel has no float support and no `bool` type
+(comparisons yield `1` / `0`), and it carries a 1 GiB memory arena; scripts
+that need floats stay on the interpreted kernel, which dies with a hint
+instead of misbehaving. Compiled binaries reach numbers up to
+±2305843009213693951; larger literals are refused with a hint.
+
 ## Values
 
 | Type    | Examples                | Notes                                   |

@@ -1,0 +1,14 @@
+let m = {alpha: 1, beta: 2}
+m["gamma"] = 3
+let total = 0
+for k, v in m { total += v }
+print(total, len(m))
+fn make_adder(n) { return fn(x) { return x + n } }
+let add5 = make_adder(5)
+print(add5(37))
+fn fact(n) { if n <= 1 { return 1 } return n * fact(n - 1) }
+print(fact(10))
+let s = "the quick brown fox"
+print(slice(s, 4, 9), s[0], len(s))
+if "fox" in s { print("fox found") }
+print("self-hosted", 6 * 7)
