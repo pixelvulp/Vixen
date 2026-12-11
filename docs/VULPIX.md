@@ -65,6 +65,20 @@ own dependencies are fetched and pinned too. Pinning is per-ref — a tag
 never moves, a branch does; `update` follows the ref, `install` follows the
 lock.
 
+While a package downloads, a small vulpix trots across the progress bar:
+
+```text
+   /\_/\
+  ( -.-)~\
+   /  /
+  [=====             ] fetching fox-args
+```
+
+The fetch runs in the background and vulpix redraws the fox until git is
+done, then clears the block and prints the result. It animates only on a
+terminal — piped output (logs, CI) gets the plain messages — and you can
+force it off with `VULPIX_NOANIM=1`.
+
 ## Importing a package
 
 Inside `vulpix_modules/<name>/` sits an ordinary Vixen module — import it by
