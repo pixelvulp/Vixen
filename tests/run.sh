@@ -25,6 +25,20 @@ code=0
 ./vixen -e 'let x = missing' >/dev/null 2>&1 || code=$?
 [ "$code" -eq 1 ]
 
+code=0
+./vixen -e 'print(int(1e19))' >/dev/null 2>&1 || code=$?
+[ "$code" -eq 1 ] || { echo "int() overflow should be an error"; exit 1; }
+
+code=0
+./vixen -e 'print(floor(1e300))' >/dev/null 2>&1 || code=$?
+[ "$code" -eq 1 ] || { echo "floor() out of range should be an error"; exit 1; }
+
+out=$(./vixen --native -e 'print([3, 1, 2].sort())')
+[ "$out" = "[1, 2, 3]" ] || { echo "native method dispatch failed: $out"; exit 1; }
+
+out=$(./vixen --native -e 'print("a,b".split(","))')
+[ "$out" = "[\"a\", \"b\"]" ] || { echo "native string method failed: $out"; exit 1; }
+
 ./vixen examples/fizzbuzz.vix | head -3
 ./vixen examples/hello.vix Foxy
 

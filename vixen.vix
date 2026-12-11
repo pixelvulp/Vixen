@@ -1790,6 +1790,7 @@ fn exec_import(n, env) {
 
 fn v_repr_str(s) {
     let out = "\""
+    let hexc = "0123456789abcdef"
     let i = 0
     while i < len(s) {
         let c = s[i]
@@ -1798,6 +1799,12 @@ fn v_repr_str(s) {
         else if c == "\r" { out += "\\r" }
         else if c == "\"" { out += "\\\"" }
         else if c == "\\" { out += "\\\\" }
+        else if c < " " {
+            let o = ord(c)
+            if o == 0 { out += "\\0" }
+            else if o == 27 { out += "\\e" }
+            else { out += "\\u00" + hexc[o / 16] + hexc[o % 16] }
+        }
         else { out += c }
         i += 1
     }

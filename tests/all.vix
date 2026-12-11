@@ -145,6 +145,18 @@ assert(round(2.5) == 3)
 assert(floor(-2.7) == -3)
 assert(ceil(-2.7) == -2)
 assert(round(-2.5) == -3)
+
+# float printing: shortest form that round-trips
+assert(str(0.1) == "0.1")
+assert(str(0.1 + 0.2) != str(0.3))
+assert(str(0.5) == "0.5")
+assert(str(1e21) == "1e+21")
+
+# repr escapes control bytes so the result can round-trip
+assert(repr("a" + byte(0)) == "\"a\\0\"")
+assert(repr("x" + byte(27)) == "\"x\\e\"")
+assert(repr("y" + byte(7)) == "\"y\\u0007\"")
+assert(repr("hi") == "\"hi\"")
 assert(["b", "a", "c"].sort() == ["a", "b", "c"])
 assert(reverse([1, 2, 3]) == [3, 2, 1])
 assert(pow(2, 10) == 1024)

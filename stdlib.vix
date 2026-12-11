@@ -78,13 +78,21 @@ fn abs(x) {
 }
 
 # The kernel's $int() truncates toward zero; floor and ceil fix up the sign.
+fn _int_in_range(x, who) {
+    if type(x) == "float" and (x != x or x >= 9223372036854775808.0 or x < -9223372036854775808.0) {
+        $err(who + "() out of range: " + str(x))
+    }
+}
+
 fn floor(x) {
+    _int_in_range(x, "floor")
     let t = $int(x)
     if x < 0 and x != t { return t - 1 }
     return t
 }
 
 fn ceil(x) {
+    _int_in_range(x, "ceil")
     let t = $int(x)
     if x > 0 and x != t { return t + 1 }
     return t
