@@ -2,3 +2,5 @@ vixen
 *.o
 *.tar.gz
 vixen_vix.h
+tests/.vulpix_tmp/
+tests/.vixtools_tmp/

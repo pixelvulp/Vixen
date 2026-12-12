@@ -1,0 +1,121 @@
+# vixrun.vix — a tiny task runner: a Makefile-shaped file, in Vixen.
+#
+# A `vix.tasks` file in the working directory maps names to shell commands:
+#
+#     # comment
+#     build = "vixen compile.vix main.vix app"
+#     test  = "vixen tests/run.vix"
+#
+#     vixen vixrun.vix              # list tasks
+#     vixen vixrun.vix build        # run one
+#     vixen vixrun.vix build test   # run several, stop on first failure
+#
+# Each task runs through the shell with its output passed through; a failing
+# task exits 1. `default = "..."` names the task that runs when only `-` is
+# given: `vixen vixrun.vix -`.
+
+fn fail(msg) {
+    eprint("vixrun: " + msg)
+    exit(1)
+}
+
+fn tasks_file() {
+    if is_file("vix.tasks") { return "vix.tasks" }
+    fail("no vix.tasks here — add one: build = \"your command\"")
+    return ""
+}
+
+# name -> command, in file order; `#` lines and blanks are skipped.
+fn parse_tasks(path) {
+    let tasks = {}
+    let order = []
+    for line in split(read(path), "\n") {
+        let t = trim(line)
+        if t == "" or starts(t, "#") { continue }
+        let eq = t.find("=")
+        if eq < 1 { fail("bad task line (want name = \"command\"): " + t) }
+        let name = trim(slice(t, 0, eq))
+        let cmd = trim(slice(t, eq + 1, len(t)))
+        if len(cmd) >= 2 and starts(cmd, "\"") and ends(cmd, "\"") {
+            cmd = slice(cmd, 1, len(cmd) - 1)
+        }
+        if name == "" or cmd == "" { fail("bad task line: " + t) }
+        if has(tasks, name) { fail("duplicate task: " + name) }
+        tasks[name] = cmd
+        push(order, name)
+    }
+    return {tasks: tasks, order: order}
+}
+
+fn list_tasks(path) {
+    let t = parse_tasks(path)
+    print("tasks in " + path + ":")
+    for name in t.order {
+        print("  " + name + "  " + t.tasks[name])
+    }
+}
+
+fn run_task(t, name) {
+    if not has(t.tasks, name) {
+        eprint("vixrun: no task '" + name + "' — have: " + join(t.order, ", "))
+        exit(1)
+    }
+    let cmd = t.tasks[name]
+    print("vixrun: " + name + " $ " + cmd)
+    let r = run(cmd)
+    write(r.out)
+    if trim(r.err) != "" {
+        ewrite(r.err)
+    }
+    if not r.ok {
+        eprint("vixrun: task '" + name + "' failed (exit " + str(r.code) + ")")
+        exit(1)
+    }
+    return true
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# Hop to the fast engine when started on the ROM one (the $-primitives are
+# only visible there) — keeps long task chains off the interpreted VM.
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+fn main_vixrun(argv) {
+    hop_to_fast_engine(argv)
+    let path = tasks_file()
+    let t = parse_tasks(path)
+    if len(argv) == 0 {
+        list_tasks(path)
+        exit(0)
+    }
+    for a in argv {
+        if a == "--list" or a == "-l" {
+            list_tasks(path)
+            continue
+        }
+        let name = a
+        if a == "-" {
+            if has(t.tasks, "default") {
+                name = "default"
+            } else {
+                fail("no 'default' task — have: " + join(t.order, ", "))
+            }
+        }
+        run_task(t, name)
+    }
+}
+
+if program.ends("vixrun.vix") {
+    main_vixrun(args)
+}

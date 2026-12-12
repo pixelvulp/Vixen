@@ -1,0 +1,209 @@
+# tests/vixtools.vix — tests for the six small tools:
+# preflight.vix, vixdoc.vix, vixfmt.vix, vixrun.vix, vixenv.vix, logfox.vix.
+# run with: vixen tests/vixtools.vix  (part of tests/run.sh)
+
+import "../preflight.vix" as preflight
+import "../vixdoc.vix" as vixdoc
+import "../vixfmt.vix" as vixfmt
+import "../vixrun.vix" as vixrun
+import "../vixenv.vix" as vixenv
+import "../logfox.vix" as logfox
+import "../vulpix.vix" as vulpix
+
+let TMP = "tests/.vixtools_tmp"
+vulpix.rm_rf(TMP)
+vulpix.mkdir_p(TMP)
+
+fn write_tmp(name, text) {
+    let p = TMP + "/" + name
+    write_file(p, text)
+    return p
+}
+
+# All whitespace removed — the vixfmt invariant compares these.
+fn sq(s) {
+    return replace(replace(replace(s, " ", ""), "\t", ""), "\n", "")
+}
+
+# ---------- preflight: command scanning ----------
+
+assert(preflight.scan_cmds("") == [], "preflight: empty source")
+assert(preflight.scan_cmds("run(\"ls -la\")") == ["ls"], "preflight: run literal")
+assert(preflight.scan_cmds("exec(\"git status\")") == ["git"], "preflight: exec literal")
+assert(preflight.scan_cmds("let s = \"not a command\"") == [], "preflight: plain string ignored")
+assert(preflight.scan_cmds("# run(\"ls\")\nrun(\"tar xf b\")") == ["tar"], "preflight: comments skipped")
+assert(preflight.scan_cmds("// run(\"ls\")\nexec(\"curl url\")") == ["curl"], "preflight: // comments skipped")
+assert(preflight.scan_cmds("run(\"a && b || c; d | e\")") == ["a", "b", "c", "d", "e"],
+    "preflight: segment operators")
+assert(preflight.scan_cmds("run(\"sudo make install\")") == ["make"], "preflight: sudo skipped")
+assert(preflight.scan_cmds("run(\"FOO=1 bar\")") == ["bar"], "preflight: env prefix skipped")
+assert(preflight.scan_cmds("run(\"git add .\")\nrun(\"git push\")") == ["git"],
+    "preflight: duplicates removed")
+assert(preflight.scan_cmds("run(\"ls \\\"quoted\\\"\")") == ["ls"], "preflight: escapes resolved")
+
+assert(preflight.scan_imports("import \"a.vix\" as a") == ["a.vix"], "preflight: import found")
+assert(preflight.scan_imports("let x = import_fn(\"nope\")") == [], "preflight: import( not fooled")
+
+# ---------- preflight: import closure ----------
+
+write_tmp("closure_main.vix", "import \"closure_a.vix\" as a\nrun(\"ls\")\n")
+write_tmp("closure_a.vix", "import \"closure_b.vix\" as b\n")
+write_tmp("closure_b.vix", "let x = 1\n")
+let closure = preflight.import_closure(TMP + "/closure_main.vix")
+assert(closure[0] == TMP + "/closure_main.vix", "preflight: closure starts at root")
+assert(len(closure) == 3, "preflight: closure follows imports")
+assert(preflight.import_closure(TMP + "/missing.vix") == [],
+    "preflight: unresolvable files skipped")
+
+# ---------- preflight: missing-command detection ----------
+
+let miss = preflight.missing_cmds(["ls", "no_such_command_zzz"])
+assert(len(miss) == 1 and miss[0] == "no_such_command_zzz", "preflight: finds missing")
+assert(len(preflight.missing_cmds(["ls"])) == 0, "preflight: present commands pass")
+
+# ---------- vixdoc ----------
+
+write_tmp("doc_me.vix", join([
+    "# Adds two numbers.",
+    "# Returns the sum.",
+    "fn add(a, b) {",
+    "    return a + b",
+    "}",
+    "",
+    "# undocumented one",
+    "fn sneaky(x) { return x }",
+    "",
+    "fn plain() { return 1 }"
+], "\n"))
+let docs = vixdoc.doc_file(TMP + "/doc_me.vix")
+assert(len(docs) == 3, "vixdoc: three functions found")
+assert(docs[0].sig == "add(a, b)", "vixdoc: signature extracted")
+assert(docs[0].doc == ["Adds two numbers.", "Returns the sum."], "vixdoc: doc lines kept")
+assert(docs[1].doc == ["undocumented one"], "vixdoc: pending comments attach to next fn")
+assert(len(docs[2].doc) == 0, "vixdoc: blank line resets pending doc")
+
+# emit() prints the Markdown reference (asserted through the CLI below).
+vixdoc.emit(docs, "doc_me.vix")
+
+# ---------- vixfmt ----------
+
+# vixfmt is whitespace-only: token stream must survive.
+let messy = "fn f( ) {\n\tif x {\ny( )\n}\n}\n"
+let clean = vixfmt.fmt_src(messy)
+assert(clean == "fn f( ) {\n    if x {\n        y( )\n    }\n}\n",
+    "vixfmt: indent, brace space, leading/trailing whitespace")
+assert(vixfmt.fmt_src("a\r\nb  \n") == "a\nb\n", "vixfmt: CRLF and trailing spaces")
+assert(vixfmt.fmt_src("x = \"unterminated\ny = 1\n") ==
+    "x = \"unterminated\ny = 1\n", "vixfmt: continuation line untouched")
+assert(ends(vixfmt.fmt_src("a"), "\n"), "vixfmt: final newline ensured")
+
+# The whitespace-only invariant: stripping all whitespace from the input and
+# the output leaves the same bytes.
+let sample = "fn  f( a,b ) {\n  let s=\"x y\"  # keep\n  return s }\n"
+let fmtd = vixfmt.fmt_src(sample)
+assert(sq(sample) == sq(fmtd), "vixfmt: tokens preserved (invariant)")
+
+# ---------- vixrun ----------
+
+write_tmp("vix.tasks", join([
+    "# task file",
+    "build = \"echo built\"",
+    "greet = \"echo hi\"",
+    "  bad = ",
+    "dup = \"echo 1\"",
+    "dup = \"echo 2\""
+], "\n"))
+let r = run("cd " + TMP + " && ../../vixen --native ../../vixrun.vix")
+assert(r.code == 1, "vixrun CLI: bad/duplicate task lines fail")
+
+write_tmp("vix.tasks", join([
+    "build = \"echo built\"",
+    "default = \"echo hi\""
+], "\n"))
+let tasks = vixrun.parse_tasks(TMP + "/vix.tasks")
+assert(tasks.tasks.build == "echo built", "vixrun: command parsed")
+assert(tasks.order == ["build", "default"], "vixrun: file order kept")
+assert(vixrun.run_task(tasks, "build"), "vixrun: successful task returns true")
+
+# ---------- vixenv ----------
+
+assert(vixenv.parse_line("KEY=value") == ["KEY", "value"], "vixenv: plain line")
+assert(vixenv.parse_line("export KEY=value") == ["KEY", "value"], "vixenv: export prefix")
+assert(vixenv.parse_line("KEY=\"quoted value\"") == ["KEY", "quoted value"], "vixenv: double quotes")
+assert(vixenv.parse_line("KEY='single'") == ["KEY", "single"], "vixenv: single quotes")
+assert(vixenv.parse_line("KEY=value # comment") == ["KEY", "value"], "vixenv: trailing comment")
+assert(vixenv.parse_line("KEY=\"a # b\"") == ["KEY", "a # b"], "vixenv: quoted hash kept")
+assert(vixenv.parse_line("  KEY = spaced ") == ["KEY", "spaced"], "vixenv: whitespace trimmed")
+assert(vixenv.parse_line("# comment") == nil, "vixenv: comment skipped")
+assert(vixenv.parse_line("") == nil, "vixenv: blank skipped")
+assert(vixenv.parse_line("BAD-KEY=1") == nil, "vixenv: invalid key rejected")
+assert(vixenv.parse_line("=novalue") == nil, "vixenv: no key rejected")
+
+write_tmp("t.env", join([
+    "# cfg",
+    "export FOXVAL=hello world",
+    "QUOTED=\"quoted value\""
+], "\n"))
+let envs = vixenv.parse_env(TMP + "/t.env")
+assert(envs.order == ["FOXVAL", "QUOTED"], "vixenv: order kept")
+assert(envs.env.FOXVAL == "hello world", "vixenv: value parsed")
+assert(envs.env.QUOTED == "quoted value", "vixenv: quotes stripped")
+
+# ---------- logfox ----------
+
+assert(logfox.want_line("any line", ""), "logfox: empty grep matches all")
+assert(logfox.want_line("has needle", "needle"), "logfox: substring match")
+assert(not logfox.want_line("nothing", "needle"), "logfox: no match")
+
+assert(logfox.paint_line("plain", false) == "plain", "logfox: no color passthrough")
+let painted = logfox.paint_line("x ERROR y", true)
+assert(contains(painted, "ERROR") and painted != "x ERROR y", "logfox: level painted")
+assert(logfox.paint_line("no level here", true) == "no level here", "logfox: unpainted line")
+let warn = logfox.paint_line("WARN hi", true)
+assert(contains(warn, "33mWARN"), "logfox: warn color")
+
+assert(logfox.emit_lines("aaa\nbbb\n", "ZZZ", false, false) == 8,
+    "logfox: bytes consumed for two complete lines")
+assert(logfox.emit_lines("aaa\nbbb", "ZZZ", false, false) == 4,
+    "logfox: unterminated last line held back")
+
+# ---------- CLI smoke (fast engine) ----------
+
+let V = "./vixen --native "
+let r = nil
+
+write_tmp("cli_preflight.vix", "run(\"no_such_command_zzz\")\n")
+r = run(V + "preflight.vix " + TMP + "/cli_preflight.vix")
+assert(r.code == 1 and contains(r.err, "missing"), "preflight CLI: reports missing")
+
+write_tmp("cli_ok.vix", "run(\"ls\")\n")
+r = run(V + "preflight.vix " + TMP + "/cli_ok.vix")
+assert(r.code == 0 and contains(r.out, "all 1 present"), "preflight CLI: all present")
+
+write_tmp("cli_fmt.vix", "fn f( ) {\n\treturn  1\n}\n")
+r = run(V + "vixfmt.vix " + TMP + "/cli_fmt.vix")
+let fmtd_cli = read(TMP + "/cli_fmt.vix")
+assert(r.code == 0 and contains(fmtd_cli, "fn f( ) {") and contains(fmtd_cli, "    return"),
+    "vixfmt CLI: formats file")
+
+write_tmp("cli_fmt.vix", "fn f( ) {\n\treturn  1\n}\n")
+r = run(V + "vixfmt.vix --check " + TMP + "/cli_fmt.vix")
+assert(r.code == 1 and contains(r.err, "would reformat"), "vixfmt CLI: --check flags dirt")
+
+write_tmp("cli_doc.vix", "# does a thing\nfn thing(x) { return x }\n")
+r = run(V + "vixdoc.vix " + TMP + "/cli_doc.vix")
+assert(r.code == 0 and contains(r.out, "## `fn thing(x)`"), "vixdoc CLI: emits markdown")
+
+r = run("cd " + TMP + " && ../../vixen --native ../../vixrun.vix build")
+assert(r.code == 0 and contains(r.out, "built"), "vixrun CLI: runs task from vix.tasks")
+
+r = run(V + "vixenv.vix run " + TMP + "/t.env -- sh -c 'printf %s \"$FOXVAL\"'")
+assert(r.code == 0 and trim(r.out) == "hello world", "vixenv CLI: run mode exports env")
+
+r = run(V + "logfox.vix " + TMP + "/t.env --grep FOX --no-color")
+assert(r.code == 0 and trim(r.out) == "export FOXVAL=hello world", "logfox CLI: grep filters")
+
+r = run("./vixen preflight.vix " + TMP + "/cli_ok.vix")
+assert(r.code == 0, "preflight CLI: ROM engine hops to fast engine")
+
+print("vixtools: all tests passed")

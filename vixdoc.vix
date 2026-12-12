@@ -1,0 +1,135 @@
+# vixdoc.vix — a Markdown API reference from Vixen source.
+#
+#     vixen vixdoc.vix tools.vix              one file
+#     vixen vixdoc.vix vulpix_modules/        a whole tree
+#
+# Every top-level `fn name(args) { ... }` gets a section; the `#` comment
+# block directly above it (blank lines break the block) becomes its docs.
+# Output goes to stdout, so it pipes: `vixen vixdoc.vix vulpix.vix > api.md`.
+
+fn fail(msg) {
+    eprint("vixdoc: " + msg)
+    exit(1)
+}
+
+fn strip_comment(t) {
+    if starts(t, "# ") { return slice(t, 2, len(t)) }
+    if starts(t, "#") { return slice(t, 1, len(t)) }
+    return t
+}
+
+# "fn name(a, b) { body" -> "name(a, b)"
+fn sig_of(t) {
+    let s = slice(t, 2, len(t))
+    let brace = s.find("{")
+    if brace >= 0 { s = trim(slice(s, 0, brace)) }
+    if s == "" { return "" }
+    if not contains(s, "(") { return "" }
+    return s
+}
+
+# One file -> a list of {sig, doc} entries, in source order.
+fn doc_file(path) {
+    let lines = split(read(path), "\n")
+    let out = []
+    let pending = []
+    for line in lines {
+        let t = trim(line)
+        if starts(t, "#") {
+            push(pending, strip_comment(t))
+            continue
+        }
+        if t == "" {
+            pending = []
+            continue
+        }
+        if starts(t, "fn ") {
+            let sig = sig_of(t)
+            if sig != "" {
+                push(out, {sig: sig, doc: pending})
+            }
+        }
+        pending = []
+    }
+    return out
+}
+
+fn walk_vix(dir, out) {
+    for name in sort(ls(dir)) {
+        let p = dir + "/" + name
+        if is_dir(p) {
+            if not starts(name, ".") { walk_vix(p, out) }
+        } else if ends(name, ".vix") {
+            push(out, p)
+        }
+    }
+    return out
+}
+
+fn emit(entries, title) {
+    print("# API — " + title)
+    print("")
+    if len(entries) == 0 {
+        print("_no documented functions_")
+        print("")
+        return
+    }
+    for e in entries {
+        print("## `fn " + e.sig + "`")
+        print("")
+        for d in e.doc {
+            print(d)
+        }
+        if len(e.doc) == 0 {
+            print("_undocumented_")
+        }
+        print("")
+    }
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# Line-level scanning is fine on either engine, but a whole tree on the ROM
+# engine is slow; hop to the fast one when available (the $-primitives are
+# only visible there).
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+fn main_vixdoc(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) == 0 {
+        print("usage: vixen vixdoc.vix <file.vix | dir> ...")
+        exit(1)
+    }
+    let first = true
+    for a in argv {
+        if not first { print("") }
+        first = false
+        if not is_file(a) and not is_dir(a) { fail("no such file or directory: " + a) }
+        if is_file(a) {
+            emit(doc_file(a), a)
+        } else {
+            let files = walk_vix(a, [])
+            if len(files) == 0 { fail("no .vix files under " + a) }
+            for i in 0..len(files) {
+                let f = files[i]
+                emit(doc_file(f), f)
+                if i + 1 < len(files) { print("") }
+            }
+        }
+    }
+}
+
+if program.ends("vixdoc.vix") {
+    main_vixdoc(args)
+}
