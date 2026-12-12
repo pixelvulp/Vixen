@@ -1,0 +1,129 @@
+# tests/ada.vix — tests for ada.vix, the Ada compiler (The Archivist).
+# run with: vixen tests/ada.vix  (part of tests/run.sh)
+
+import "../ada.vix" as ada
+
+# ---------- lexer ----------
+
+let toks = ada.c_lex("let x = 1 // trailing\n# whole line\nmut y = \"s\"\n")
+assert(toks[0].t == "kw" and toks[0].v == "let", "ada lex: let keyword")
+assert(toks[1].t == "ident" and toks[1].v == "x", "ada lex: ident")
+assert(toks[3].t == "num" and toks[3].v == 1, "ada lex: number")
+assert(toks[4].t == "nl", "ada lex: newline after statement")
+assert(toks[6].t == "kw" and toks[6].v == "mut", "ada lex: comments skipped, mut found")
+assert(toks[9].t == "str" and toks[9].v == "s", "ada lex: string")
+
+let ktoks = ada.c_lex("set elif while")
+assert(ktoks[0].v == "set" and ktoks[0].t == "kw", "ada lex: set is a keyword")
+assert(ktoks[1].v == "elif" and ktoks[1].t == "kw", "ada lex: elif is a keyword")
+
+# ---------- parser ----------
+
+fn parse_of(src) {
+    return ada.c_parse_program(ada.c_new_parser(ada.c_lex(src)))
+}
+
+let prog = parse_of("fn main() {\n    let x = 1\n}\n")
+assert(prog[0] == "prog", "ada parse: program node")
+assert(len(prog[1]) == 1 and prog[1][0][2] == "main", "ada parse: fn main recorded")
+
+prog = parse_of("fn main() {\n    mut x = 1\n    set x = 2\n    set x += 3\n}\n")
+let body = prog[1][0][4]
+assert(body[0][0] == "mutlet", "ada parse: mutlet node")
+assert(body[1][0] == "assign", "ada parse: set x = e is an amendment")
+assert(body[2][3][0] == "binop" and body[2][3][2] == "+", "ada parse: set x += e desugars")
+
+prog = parse_of("fn main() {\n    if a {\n        print(1)\n    } elif b {\n        print(2)\n    } elif c {\n        print(3)\n    } else {\n        print(4)\n    }\n}\n")
+let ifnode = prog[1][0][4][0]
+assert(ifnode[0] == "if", "ada parse: if node")
+assert(len(ifnode[2]) == 3, "ada parse: elif chains into branches")
+assert(ifnode[3] != nil, "ada parse: else body kept")
+
+prog = parse_of("fn main() {\n    let x = [1, \"two\", nil]\n    x[0] = 9\n}\n")
+assert(prog[1][0][4][1][0] == "setindex", "ada parse: element mutation allowed bare")
+
+let badp = ada.c_new_parser(ada.c_lex("fn main() {\n    let x = 1\n    x = 2\n}\n"))
+let badprog = ada.c_parse_program(badp)
+assert(badp.err != nil and contains(badp.err, "the Archivist does not rewrite yesterday"),
+    "ada parse: binding rewrite refused")
+badp = ada.c_new_parser(ada.c_lex("fn main() {\n    let x = 1\n    x += 2\n}\n"))
+badprog = ada.c_parse_program(badp)
+assert(badp.err != nil and contains(badp.err, "set x +="),
+    "ada parse: compound rewrite refused, set suggested")
+
+# ---------- the seal (hash + manifest) ----------
+
+let h1 = ada.c_hash("fn main() {\n    print(1)\n}\n")
+let h2 = ada.c_hash("fn main() {\n    print(2)\n}\n")
+assert(h1 != "" and h1 != h2, "ada seal: distinct sources, distinct hashes")
+assert(ada.c_hash("same") == ada.c_hash("same"), "ada seal: stable")
+assert(ada.c_hash("em-dash — and \0 binary-ish") != "", "ada seal: non-ascii safe")
+
+# ---------- compile to an ELF image in-process ----------
+
+let image = ada.c_compile("fn main() {\n    print(\"ok\")\n}\n")
+assert(len(image) > 1000, "ada compile: image emitted")
+assert(image[0] == chr(127) and image[1] == "E" and image[2] == "L" and image[3] == "F",
+    "ada compile: ELF magic")
+
+# ---------- e2e: compile, run, and the Archivist's judgments ----------
+
+let TMP = "tests/.ada_tmp"
+if is_dir(TMP) {
+    for f in ls(TMP) {
+        rm(TMP + "/" + f)
+    }
+} else {
+    mkdir(TMP)
+}
+
+fn compile_ada(name, src) {
+    let p = TMP + "/" + name
+    write_file(p, src)
+    return p
+}
+
+let V = "./vixen --native "
+
+let hello = compile_ada("hello.ada", "fn main() {\n    print(\"archived\")\n}\n")
+let r = run(V + "ada.vix " + hello + " " + TMP + "/hello-bin")
+assert(r.code == 0 and contains(r.out, "archived"), "ada e2e: compiles")
+r = run(TMP + "/hello-bin")
+assert(r.code == 0 and trim(r.out) == "archived", "ada e2e: binary runs")
+
+r = run(V + "ada.vix " + hello + " " + TMP + "/hello-bin2 --manifest")
+assert(r.code == 0 and is_file(TMP + "/hello-bin2.manifest"), "ada e2e: manifest written")
+let man = read(TMP + "/hello-bin2.manifest")
+assert(contains(man, "source-hash:") and contains(man, "the Archivist of Better Yesterdays"),
+    "ada e2e: manifest is the Archivist's record")
+
+let rewrite = compile_ada("rewrite.ada", "fn main() {\n    let x = 1\n    x = 2\n}\n")
+r = run(V + "ada.vix " + rewrite + " " + TMP + "/rewrite-bin")
+assert(r.code == 1 and contains(r.err, "the Archivist does not rewrite yesterday"),
+    "ada e2e: yesterday is not rewritten")
+
+let nomut = compile_ada("nomut.ada", "fn main() {\n    let x = 1\n    set x = 2\n}\n")
+r = run(V + "ada.vix " + nomut + " " + TMP + "/nomut-bin")
+assert(r.code == 1 and contains(r.err, "mut x"), "ada e2e: set needs mut")
+
+let ledger = compile_ada("ledger.ada", join([
+    "fn main() {",
+    "    mut total = 0",
+    "    for x, i in [10, 20, 30] {",
+    "        set total += x",
+    "    }",
+    "    if total == 60 {",
+    "        print(\"ledger balances\")",
+    "    } elif total > 0 {",
+    "        print(\"ledger open\")",
+    "    } else {",
+    "        print(\"ledger empty\")",
+    "    }",
+    "}"
+], "\n"))
+r = run(V + "ada.vix " + ledger + " " + TMP + "/ledger-bin")
+assert(r.code == 0, "ada e2e: ledger compiles")
+r = run(TMP + "/ledger-bin")
+assert(r.code == 0 and trim(r.out) == "ledger balances", "ada e2e: mut/set/elif run natively")
+
+print("ada: all tests passed")

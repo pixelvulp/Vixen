@@ -135,6 +135,7 @@ vixen: backup.vix:5: undefined variable 'nmae' (declare it with: let nmae = ...)
 
 - [docs/REFERENCE.md](docs/REFERENCE.md) — the full language reference
 - [docs/VULPIX.md](docs/VULPIX.md) — the optional package manager (`vulpix.vix`)
+- [docs/ADA.md](docs/ADA.md) — Ada, the second language: The Archivist of Better Yesterdays (`ada.vix`)
 - [examples/](examples/) — runnable scripts, from FizzBuzz to a backup tool
 - [tests/all.vix](tests/all.vix) — the executable test suite
 

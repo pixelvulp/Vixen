@@ -52,7 +52,7 @@ out=$(printf 'let x = 41\nx + 1\n' | ./vixen | grep -F 'vix> = 42')
 out=$(printf 'echo shell-fox\n' | ./vixen | grep -F 'vix> shell-fox')
 [ -n "$out" ]
 
-out=$(printf 'ls tests | head -1\n' | ./vixen | grep -F 'vix> all.vix')
+out=$(printf 'ls tests/ada.vix | head -1\n' | ./vixen | grep -F 'vix> tests/ada.vix')
 [ -n "$out" ]
 
 out=$(printf 'cd /\npwd\nexit\n' | ./vixen | grep -F 'vix> /')
@@ -108,6 +108,9 @@ echo "== forge (standalone binary from pure Vixen) =="
 out=$(/tmp/vix-forged)
 [ "$out" = "forged by vixen" ]
 rm -f /tmp/vix-forged
+
+echo "== ada (the Archivist's compiler) =="
+./vixen --native tests/ada.vix
 
 echo "== compiled (compile.vix -> native x86-64) =="
 for t in arith fib collatz logic strings lists loops maps io regress shadow; do
