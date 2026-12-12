@@ -1,0 +1,246 @@
+# vixfmt.vix — a whitespace-only formatter for Vixen source.
+#
+#     vixen vixfmt.vix foo.vix            rewrite in place
+#     vixen vixfmt.vix --check .          exit 1 if anything would change
+#
+# What it does, and all it does:
+#   - reindents by bracket depth ({, (, [ all count), 4 spaces per level
+#   - puts one space before a `{` when something else precedes it on the line
+#   - strips trailing whitespace
+#   - normalizes CRLF to LF and makes sure the file ends with exactly one \n
+#
+# It never touches tokens: strings (including interpolated and `\`-continued
+# ones), comments and their contents are skipped when counting brackets, and
+# lines inside a continued string are left exactly as written. The guarantee
+# is testable: stripping all whitespace from before and after must give the
+# same bytes, and tests/vixtools.vix asserts exactly that.
+
+fn fail(msg) {
+    eprint("vixfmt: " + msg)
+    exit(1)
+}
+
+fn rstrip(line) {
+    let s = line
+    while len(s) > 0 and (s[len(s) - 1] == " " or s[len(s) - 1] == "\t") {
+        s = slice(s, 0, len(s) - 1)
+    }
+    return s
+}
+
+fn indent(n) {
+    let s = ""
+    let i = 0
+    while i < n { s += "    "; i += 1 }
+    return s
+}
+
+# Walk one line outside of strings and comments: rebuild it without leading
+# whitespace (fixing space-before-{), count bracket deltas, and report whether
+# the line opens a string it does not close (`\`-continued) or starts with a
+# closing bracket.
+fn scan_line(line) {
+    let tail = ""
+    let started = false
+    let starts_close = false
+    let opens = 0
+    let closes = 0
+    let in_str = false
+    let i = 0
+    let n = len(line)
+    while i < n {
+        let ch = line[i]
+        if in_str {
+            tail += ch
+            if ch == "\\" and i + 1 < n {
+                i += 1
+                tail += line[i]
+            } else if ch == "\"" {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "#" or (ch == "/" and i + 1 < n and line[i + 1] == "/") {
+            tail += slice(line, i, n)
+            break
+        }
+        if ch == " " or ch == "\t" {
+            if started { tail += ch }
+            i += 1
+            continue
+        }
+        if not started {
+            started = true
+            if ch == "}" or ch == ")" or ch == "]" { starts_close = true }
+        }
+        if ch == "\"" {
+            in_str = true
+            tail += ch
+            i += 1
+            continue
+        }
+        if ch == "{" {
+            if len(tail) > 0 and tail[len(tail) - 1] != " " {
+                tail += " "
+            }
+            tail += "{"
+            opens += 1
+            i += 1
+            continue
+        }
+        if ch == "}" or ch == ")" or ch == "]" {
+            tail += ch
+            closes += 1
+            i += 1
+            continue
+        }
+        if ch == "(" or ch == "[" {
+            tail += ch
+            opens += 1
+            i += 1
+            continue
+        }
+        tail += ch
+        i += 1
+    }
+    return {tail: rstrip(tail), opens: opens, closes: closes,
+            starts_close: starts_close, unterminated: in_str}
+}
+
+# Even number of unescaped quotes means the continued string ends here.
+fn str_terminates(line) {
+    let q = 0
+    let i = 0
+    let n = len(line)
+    while i < n {
+        if line[i] == "\\" {
+            i += 2
+            continue
+        }
+        if line[i] == "\"" { q += 1 }
+        i += 1
+    }
+    return q % 2 == 0
+}
+
+fn fmt_src(src) {
+    let lines = split(replace(src, "\r\n", "\n"), "\n")
+    let out = []
+    let depth = 0
+    let cont = false
+    for line in lines {
+        if cont {
+            push(out, rstrip(line))
+            if str_terminates(line) { cont = false }
+            continue
+        }
+        let s = scan_line(line)
+        if s.unterminated {
+            push(out, rstrip(line))
+            cont = true
+            continue
+        }
+        let ind = depth
+        if s.starts_close { ind -= 1 }
+        if ind < 0 { ind = 0 }
+        if s.tail == "" {
+            push(out, "")
+        } else {
+            push(out, indent(ind) + s.tail)
+        }
+        depth += s.opens - s.closes
+        if depth < 0 { depth = 0 }
+    }
+    let res = join(out, "\n")
+    if not ends(res, "\n") { res += "\n" }
+    return res
+}
+
+fn walk_vix(dir, out) {
+    for name in sort(ls(dir)) {
+        let p = dir + "/" + name
+        if is_dir(p) {
+            if not starts(name, ".") { walk_vix(p, out) }
+        } else if ends(name, ".vix") {
+            push(out, p)
+        }
+    }
+    return out
+}
+
+fn usage() {
+    print("usage: vixen vixfmt.vix [--check] <file.vix | dir> ...")
+    print("  whitespace-only formatting: reindent, one space before {,")
+    print("  strip trailing whitespace, CRLF -> LF, one final newline.")
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# The formatter walks source byte by byte; the ROM engine's interpreted VM
+# hits its memory cliff on real files, the fast engine does it in
+# milliseconds. Re-exec under --native when started on the slow one (the
+# $-primitives are only visible there).
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+fn main_vixfmt(argv) {
+    hop_to_fast_engine(argv)
+    let check = false
+    let files = []
+    for a in argv {
+        if a == "--check" {
+            check = true
+        } else if a == "--help" or a == "-h" {
+            usage()
+            exit(0)
+        } else {
+            push(files, a)
+        }
+    }
+    if len(files) == 0 { usage(); exit(1) }
+    let all = []
+    for f in files {
+        if is_dir(f) {
+            all = walk_vix(f, all)
+        } else if is_file(f) {
+            push(all, f)
+        } else {
+            fail("no such file or directory: " + f)
+        }
+    }
+    let changed = []
+    for f in all {
+        let before = read(f)
+        let after = fmt_src(before)
+        if after != before {
+            if check {
+                push(changed, f)
+            } else {
+                write_file(f, after)
+                print("vixfmt: formatted " + f)
+            }
+        }
+    }
+    if check {
+        if len(changed) > 0 {
+            for f in changed { eprint("vixfmt: would reformat " + f) }
+            exit(1)
+        }
+        print("vixfmt: all clean")
+    }
+}
+
+if program.ends("vixfmt.vix") {
+    main_vixfmt(args)
+}

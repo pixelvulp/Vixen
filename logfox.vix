@@ -1,0 +1,146 @@
+# logfox.vix — tail, filter and colorize a log file.
+#
+#     vixen logfox.vix app.log                    # whole file, level colors
+#     vixen logfox.vix app.log --grep ERROR       # only lines containing it
+#     vixen logfox.vix app.log --stamp --follow   # poll for new lines
+#
+# Colors are chosen by level word (ERROR/FATAL red, WARN yellow, INFO green,
+# DEBUG cyan) and only applied on a terminal (TERM set, not dumb) unless
+# --color or --no-color says otherwise. `--follow` polls the file a few times
+# a second: pure Vixen tail -f, truncation-aware, no inotify. `--stamp`
+# prefixes each line with the read time (HH:MM:SS).
+
+fn fail(msg) {
+    eprint("logfox: " + msg)
+    exit(1)
+}
+
+let LEVELS = [
+    {word: "ERROR", color: "31"}, {word: "FATAL", color: "31"},
+    {word: "FAIL", color: "31"}, {word: "WARN", color: "33"},
+    {word: "INFO", color: "32"}, {word: "DEBUG", color: "36"}
+]
+
+fn paint_line(line, use_color) {
+    if not use_color { return line }
+    for lv in LEVELS {
+        if contains(line, lv.word) {
+            return replace(line, lv.word, "\e[" + lv.color + "m" + lv.word + "\e[0m")
+        }
+    }
+    return line
+}
+
+fn want_line(line, grep) {
+    if grep == "" { return true }
+    return contains(line, grep)
+}
+
+# Print the complete lines of text (an unterminated last line is held back),
+# painted, filtered, stamped; return how many bytes they consumed so --follow
+# can resume exactly there.
+fn emit_lines(text, grep, use_color, stamp) {
+    let lines = split(text, "\n")
+    let n = len(lines)
+    if n > 0 { n -= 1 }
+    let used = 0
+    let i = 0
+    while i < n {
+        let line = lines[i]
+        if want_line(line, grep) {
+            let pfx = ""
+            if stamp { pfx = date("%H:%M:%S") + " " }
+            print(pfx + paint_line(line, use_color))
+        }
+        used += len(lines[i]) + 1
+        i += 1
+    }
+    return used
+}
+
+fn color_auto() {
+    let t = env("TERM")
+    return t != nil and t != "dumb"
+}
+
+fn usage() {
+    print("usage: vixen logfox.vix [file] [--grep pat] [--follow] [--stamp] [--color|--no-color]")
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# --follow polls forever; the ROM engine's interpreted VM would slowly retain
+# memory doing that. Hop to the fast engine when started on the slow one (the
+# $-primitives are only visible there).
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+fn main_logfox(argv) {
+    hop_to_fast_engine(argv)
+    let file = ""
+    let grep = ""
+    let follow = false
+    let stamp = false
+    let color = color_auto()
+    let i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--grep" {
+            i += 1
+            if i >= len(argv) { fail("--grep needs a pattern") }
+            grep = argv[i]
+        } else if a == "--follow" {
+            follow = true
+        } else if a == "--stamp" {
+            stamp = true
+        } else if a == "--color" {
+            color = true
+        } else if a == "--no-color" {
+            color = false
+        } else if a == "--help" or a == "-h" {
+            usage()
+            exit(0)
+        } else if starts(a, "--") {
+            fail("unknown flag " + a)
+        } else {
+            file = a
+        }
+        i += 1
+    }
+    if file == "" { usage(); exit(1) }
+    if not is_file(file) { fail("no such file: " + file) }
+    let offset = 0
+    if not follow {
+        emit_lines(read(file), grep, color, stamp)
+        exit(0)
+    }
+    eprint("logfox: following " + file + " — ctrl-c to stop")
+    offset = len(read(file))
+    while true {
+        if not is_file(file) { fail("file vanished: " + file) }
+        let text = read(file)
+        let size = len(text)
+        if size < offset {
+            offset = 0
+            eprint("logfox: file was truncated — starting over")
+        }
+        if size > offset {
+            offset += emit_lines(slice(text, offset, size), grep, color, stamp)
+        }
+        sleep(0.3)
+    }
+}
+
+if program.ends("logfox.vix") {
+    main_logfox(args)
+}

@@ -1,0 +1,301 @@
+# preflight.vix — check what a script needs before running it.
+#
+#     vixen preflight.vix backup.vix
+#     preflight: backup.vix needs: git, curl — 1 missing (curl)
+#
+# Given a .vix file, preflight statically walks its import graph (relative to
+# the importing file, then the working directory) and scans every
+# run("...") / exec("...") literal. Each command's first word is checked with
+# `command -v`; the result is one line: everything present, or what is
+# missing (exit 1). Piped and chained commands (`a | b`, `a && b`) count
+# every segment, `sudo` and FOO=bar prefixes are skipped, and shell builtins
+# (echo, cd, export, ...) are assumed present.
+#
+# The scan is purely textual: comments and string contents are skipped, so
+# print("run(\"fake\")") is not mistaken for a command. Standalone by design
+# — no dependency on vulpix.vix — so it can be copied into any project.
+
+let IDENT_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+
+let SH_BUILTINS = {
+    "echo": 1, "printf": 1, "cd": 1, "exit": 1, "export": 1, "unset": 1,
+    "set": 1, "source": 1, "true": 1, "false": 1, "test": 1, "which": 1,
+    "command": 1, "eval": 1, "wait": 1, "read": 1, "return": 1, "local": 1,
+    "alias": 1, "unalias": 1, "jobs": 1, "fg": 1, "bg": 1, "kill": 1,
+    "pwd": 1, "type": 1, "help": 1, "getopts": 1, "pushd": 1, "popd": 1,
+    "dirs": 1, "ulimit": 1, "umask": 1, "trap": 1, "hash": 1, "sh": 1
+}
+
+fn fail(msg) {
+    eprint("preflight: " + msg)
+    exit(1)
+}
+
+fn dirname(p) {
+    let i = len(p) - 1
+    while i >= 0 and p[i] != "/" { i -= 1 }
+    if i < 0 { return "" }
+    return slice(p, 0, i)
+}
+
+fn basename(p) {
+    let i = len(p) - 1
+    while i >= 0 and p[i] != "/" { i -= 1 }
+    return slice(p, i + 1, len(p))
+}
+
+# ---------- the scanner ----------
+
+# Extract the shell command text from a string literal (escapes resolved),
+# split it on pipes/semicolons/&&/||, and collect the first word of each
+# segment.
+fn add_words(out, lit) {
+    let segs = []
+    let cur = ""
+    let i = 0
+    let n = len(lit)
+    while i < n {
+        let two = slice(lit, i, i + 2)
+        if two == "&&" or two == "||" {
+            push(segs, cur)
+            cur = ""
+            i += 2
+            continue
+        }
+        let ch = lit[i]
+        if ch == "|" or ch == ";" {
+            push(segs, cur)
+            cur = ""
+            i += 1
+            continue
+        }
+        cur += ch
+        i += 1
+    }
+    push(segs, cur)
+    for seg in segs {
+        let w = first_word(seg)
+        if w != "" and not has(out, w) { out[w] = 1 }
+    }
+}
+
+fn first_word(seg) {
+    let i = 0
+    let n = len(seg)
+    while i < n {
+        while i < n and (seg[i] == " " or seg[i] == "\t") { i += 1 }
+        let w = ""
+        while i < n and seg[i] != " " and seg[i] != "\t" { w += seg[i]; i += 1 }
+        if w == "" { return "" }
+        if w == "sudo" { continue }
+        let j = 0
+        let is_env = false
+        while j < len(w) {
+            if w[j] == "=" { is_env = true; break }
+            if not (w[j] in IDENT_CHARS) { break }
+            j += 1
+        }
+        if is_env { continue }
+        return w
+    }
+    return ""
+}
+
+# Scan source for run("...") / exec("...") literals, skipping comments and
+# string contents so prose can't create phantom commands.
+fn scan_cmds(src) {
+    let out = {}
+    let last = ""
+    let word = ""
+    let i = 0
+    let n = len(src)
+    while i < n {
+        let ch = src[i]
+        if ch == "#" or (ch == "/" and i + 1 < n and src[i + 1] == "/") {
+            while i < n and src[i] != "\n" { i += 1 }
+            continue
+        }
+        if ch == "\"" {
+            let lit = ""
+            i += 1
+            while i < n and src[i] != "\"" {
+                if src[i] == "\\" and i + 1 < n {
+                    i += 1
+                    let e = src[i]
+                    if e == "n" { lit += "\n" }
+                    else if e == "t" { lit += "\t" }
+                    else if e == "r" { lit += "\r" }
+                    else { lit += e }
+                } else {
+                    lit += src[i]
+                }
+                i += 1
+            }
+            i += 1
+            if last == "run" or last == "exec" { add_words(out, lit) }
+            word = ""
+            last = ""
+            continue
+        }
+        if ch in IDENT_CHARS {
+            word += ch
+        } else {
+            if word != "" { last = word; word = "" }
+        }
+        i += 1
+    }
+    let names = []
+    for w in keys(out) { push(names, w) }
+    return sort(names)
+}
+
+# ---------- the import graph ----------
+
+fn resolve_import(imp, from_dir) {
+    if is_file(imp) { return imp }
+    if from_dir != "" and is_file(from_dir + "/" + imp) { return from_dir + "/" + imp }
+    if starts(imp, "vulpix_modules/") and is_file(imp) { return imp }
+    return ""
+}
+
+# Every file the script can reach through imports, import-order safe (cycles
+# visited once), unresolvable imports skipped without stopping the walk.
+fn import_closure(path) {
+    let files = []
+    let seen = {}
+    let queue = [path]
+    while len(queue) > 0 {
+        let f = queue[0]
+        queue = slice(queue, 1, len(queue))
+        if has(seen, f) { continue }
+        seen[f] = 1
+        if not is_file(f) { continue }
+        push(files, f)
+        for imp in scan_imports(read(f)) {
+            let r = resolve_import(imp, dirname(f))
+            if r != "" { push(queue, r) }
+        }
+    }
+    return files
+}
+
+# Same byte-scan as the import finder: identifiers, comments and strings.
+fn scan_imports(src) {
+    let out = []
+    let last = ""
+    let word = ""
+    let i = 0
+    let n = len(src)
+    while i < n {
+        let ch = src[i]
+        if ch == "#" or (ch == "/" and i + 1 < n and src[i + 1] == "/") {
+            while i < n and src[i] != "\n" { i += 1 }
+            continue
+        }
+        if ch == "\"" {
+            let is_import = last == "import"
+            i += 1
+            let path = ""
+            while i < n and src[i] != "\"" {
+                if src[i] == "\\" and i + 1 < n {
+                    i += 1
+                    path += src[i]
+                } else {
+                    path += src[i]
+                }
+                i += 1
+            }
+            i += 1
+            if is_import and path != "" { push(out, path) }
+            word = ""
+            last = ""
+            continue
+        }
+        if ch in IDENT_CHARS {
+            word += ch
+        } else {
+            if word != "" { last = word; word = "" }
+        }
+        i += 1
+    }
+    return out
+}
+
+# ---------- engine ----------
+#
+# The scanners walk source byte by byte. On the default ROM engine that is
+# fine for small files but the interpreted VM hits its memory cliff on real
+# ones (a 28 KB scan OOMs); the fast engine does it in milliseconds. So when
+# a tool like this starts on the slow engine, it simply re-execs itself
+# under --native. The $-primitives are only visible on the fast engine,
+# which makes the check one `globals()` lookup.
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+# ---------- the check ----------
+
+fn missing_cmds(names) {
+    let r = run("command -v " + join(names, " "))
+    let found = {}
+    for line in split(r.out, "\n") {
+        let t = trim(line)
+        if t != "" { found[basename(t)] = 1 }
+    }
+    let missing = []
+    for nm in names {
+        if not has(found, nm) { push(missing, nm) }
+    }
+    return missing
+}
+
+fn usage() {
+    print("usage: vixen preflight.vix <script.vix>")
+    print("  statically lists the external commands a script (and its imports)")
+    print("  runs via run()/exec(), and checks each one with command -v.")
+}
+
+fn main_preflight(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) != 1 { usage(); exit(1) }
+    let script = argv[0]
+    if not is_file(script) { fail("no such file: " + script) }
+    let files = import_closure(script)
+    let need = {}
+    for f in files {
+        for w in scan_cmds(read(f)) {
+            if not has(SH_BUILTINS, w) { need[w] = 1 }
+        }
+    }
+    let names = sort(keys(need))
+    if len(names) == 0 {
+        print("preflight: " + script + " runs no external commands")
+        exit(0)
+    }
+    let missing = missing_cmds(names)
+    let line = "preflight: " + script + " needs: " + join(names, ", ")
+    if len(missing) == 0 {
+        print(line + " — all " + str(len(names)) + " present")
+        exit(0)
+    }
+    eprint(line + " — " + str(len(missing)) + " missing (" + join(missing, ", ") + ")")
+    exit(1)
+}
+
+# ---------- driver ----------
+
+if program.ends("preflight.vix") {
+    main_preflight(args)
+}

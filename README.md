@@ -135,6 +135,7 @@ vixen: backup.vix:5: undefined variable 'nmae' (declare it with: let nmae = ...)
 
 - [docs/REFERENCE.md](docs/REFERENCE.md) — the full language reference
 - [docs/VULPIX.md](docs/VULPIX.md) — the optional package manager (`vulpix.vix`)
+- [docs/TOOLS.md](docs/TOOLS.md) — the small tool suite (`preflight`, `vixdoc`, `vixfmt`, `vixrun`, `logfox`, `vixenv`)
 - [examples/](examples/) — runnable scripts, from FizzBuzz to a backup tool
 - [tests/all.vix](tests/all.vix) — the executable test suite
 

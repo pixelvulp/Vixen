@@ -11,6 +11,9 @@ echo "== unit tests =="
 echo "== package manager =="
 ./vixen tests/vulpix.vix
 
+echo "== vix tools =="
+./vixen tests/vixtools.vix
+
 echo "== smoke checks =="
 out=$(./vixen -e 'print("fox", 1 + 2)')
 [ "$out" = "fox 3" ]

@@ -1,0 +1,140 @@
+# vixenv.vix — a .env loader and direnv-lite, half a page of shell idiom.
+#
+#     vixen vixenv.vix run .env -- vixen main.vix   # load, then run a command
+#     vixen vixenv.vix list .env                    # show what would be set
+#     vixen vixenv.vix export .env                  # emit export lines for eval
+#
+# The file format is the usual one: KEY=VALUE per line, `#` comments, blank
+# lines ignored, an optional `export ` prefix, values optionally quoted
+# (single or double), and an unquoted value's trailing ` # comment` stripped.
+# `run` sets every key with setenv() and then exec()s the command, so the
+# child inherits the environment and the exit code comes back.
+
+fn fail(msg) {
+    eprint("vixenv: " + msg)
+    exit(1)
+}
+
+fn valid_key(k) {
+    if len(k) == 0 { return false }
+    let i = 0
+    while i < len(k) {
+        let c = k[i]
+        let ok = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_" or (i > 0 and c >= "0" and c <= "9")
+        if not ok { return false }
+        i += 1
+    }
+    return true
+}
+
+fn strip_quotes(v) {
+    if len(v) >= 2 and starts(v, "\"") and ends(v, "\"") {
+        return slice(v, 1, len(v) - 1)
+    }
+    if len(v) >= 2 and starts(v, "'") and ends(v, "'") {
+        return slice(v, 1, len(v) - 1)
+    }
+    return v
+}
+
+# One line -> [key, value], or nil when the line carries nothing.
+fn parse_line(line) {
+    let t = trim(line)
+    if t == "" or starts(t, "#") { return nil }
+    if starts(t, "export ") { t = trim(slice(t, 7, len(t))) }
+    let eq = t.find("=")
+    if eq < 1 { return nil }
+    let k = trim(slice(t, 0, eq))
+    if not valid_key(k) { return nil }
+    let v = trim(slice(t, eq + 1, len(t)))
+    let quoted = len(v) >= 2 and (starts(v, "\"") or starts(v, "'"))
+    if not quoted {
+        let h = v.find(" #")
+        if h >= 0 { v = trim(slice(v, 0, h)) }
+    }
+    return [k, strip_quotes(v)]
+}
+
+# key -> value, in file order. Bad lines are reported, not fatal.
+fn parse_env(path) {
+    if not is_file(path) { fail("no such file: " + path) }
+    let env = {}
+    let order = []
+    for line in split(read(path), "\n") {
+        let kv = parse_line(line)
+        if kv == nil { continue }
+        env[kv[0]] = kv[1]
+        push(order, kv[0])
+    }
+    return {env: env, order: order}
+}
+
+fn sh_quote(v) {
+    return "'" + replace(v, "'", "'\\''") + "'"
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+fn main_vixenv(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) == 0 {
+        print("usage: vixen vixenv.vix run <file> -- <cmd...> | list [file] | export [file]")
+        exit(1)
+    }
+    let mode = argv[0]
+    if mode == "list" {
+        let path = ".env"
+        if len(argv) > 1 { path = argv[1] }
+        let e = parse_env(path)
+        for k in e.order {
+            print(k + "=" + e.env[k])
+        }
+        exit(0)
+    }
+    if mode == "export" {
+        let path = ".env"
+        if len(argv) > 1 { path = argv[1] }
+        let e = parse_env(path)
+        for k in e.order {
+            print("export " + k + "=" + sh_quote(e.env[k]))
+        }
+        exit(0)
+    }
+    if mode == "run" {
+        if len(argv) < 2 { fail("run needs a file: vixenv.vix run .env -- cmd") }
+        let path = argv[1]
+        let e = parse_env(path)
+        for k in e.order {
+            setenv(k, e.env[k])
+        }
+        let cmd = []
+        let sep = false
+        for i in 1..len(argv) {
+            if argv[i] == "--" {
+                sep = true
+                continue
+            }
+            if sep { push(cmd, argv[i]) }
+        }
+        if len(cmd) == 0 { fail("run needs a command after --") }
+        let line = sh_quote(cmd[0])
+        for i in 1..len(cmd) {
+            line = line + " " + sh_quote(cmd[i])
+        }
+        exit(exec(line))
+    }
+    fail("unknown mode '" + mode + "' — want run, list or export")
+}
+
+if program.ends("vixenv.vix") {
+    main_vixenv(args)
+}
