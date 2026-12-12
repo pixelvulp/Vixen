@@ -121,5 +121,44 @@ if is_file("./vixen") {
     assert(bc.ok and bc.out.find("cleared") >= 0, "cache: clears")
 }
 
+# ---------- the walking fox ----------
+
+assert(len(vulpix.FOX_FRAMES) == 4, "anim: four frames")
+for f in vulpix.FOX_FRAMES {
+    assert(len(f) == 3, "anim: three lines per frame")
+    assert(f[0].find("/\\") >= 0, "anim: ears up")
+}
+assert(vulpix.repeat_ch("=", 3) == "===", "anim: bar builder")
+assert(vulpix.sh_quote("a b'c") == "'a b'\\''c'", "anim: shell quoting")
+vulpix.ANIM.tick = 3
+vulpix.ANIM.label = "fetching foolib"
+let bar = vulpix.anim_bar()
+assert(bar.find("===") >= 0 and bar.find("fetching foolib") >= 0, "anim: bar")
+
+# install walks the fox: fetch from a local git remote with animation forced on
+if is_file("./vixen") {
+    setenv("TERM", "xterm")
+    let remote = pwd() + "/" + TMP + "/remote"
+    vulpix.mkdir_p(remote)
+    write_tmp("remote/lib.vix", "fn twice(x) { return x * 2 }\n")
+    write_tmp("remote/vulpix.json", "{\"name\": \"foolib\", \"deps\": {}}\n")
+    let gitcfg = " -c user.email=fox@vixen -c user.name=fox"
+    assert(run("git init -q " + remote).ok, "anim: remote init")
+    assert(run("git -C " + remote + gitcfg + " add -A").ok, "anim: remote add")
+    assert(run("git -C " + remote + gitcfg + " commit -qm one").ok, "anim: remote commit")
+
+    let proj = TMP + "/animproj"
+    vulpix.mkdir_p(proj)
+    write_tmp("animproj/vulpix.json",
+        "{\"name\": \"animproj\", \"deps\": {\"foolib\": {\"source\": \"" + remote + "\"}}}\n")
+    let inst = run("cd " + proj + " && ../../../vixen ../../../vulpix.vix install")
+    assert(inst.ok, "anim: install succeeds")
+    assert(inst.err.find("/\\") >= 0, "anim: the fox walks while fetching")
+    assert(is_file(proj + "/vulpix_modules/foolib/lib.vix"), "anim: package fetched")
+    assert(is_file(proj + "/vulpix.lock"), "anim: lock written")
+    assert(not is_file(proj + "/vulpix_modules/.fetch.stat"), "anim: no leftover status file")
+    setenv("TERM", "dumb")
+}
+
 vulpix.rm_rf(TMP)
 print("vulpix tests passed")
