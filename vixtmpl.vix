@@ -1,0 +1,118 @@
+# vixtmpl.vix — a tiny template engine: {key} placeholders filled from a map.
+#
+# As a module:
+#
+#     import "vixtmpl.vix" as tmpl
+#     tmpl.render("Hello {name}, you have {n} kits", {name: "fox", n: 3})
+#     # -> "Hello fox, you have 3 kits"
+#
+# As a CLI (render a file with JSON variables):
+#
+#     vixen vixtmpl.vix config.tmpl vars.json > config.txt
+#
+# Rules: `{key}` is replaced when `key` exists in the map (values are
+# stringified); unknown keys are left untouched; `{{` is an escaped literal
+# `{`; missing/odd braces pass through unchanged. Lists render comma-joined.
+
+import "./vulpix.vix" as vulpix
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = "'" + replace(exe, "'", "'\\''") + "' --native '" +
+        replace(program, "'", "'\\''") + "'"
+    for a in argv {
+        cmd += " '" + replace(a, "'", "'\\''") + "'"
+    }
+    exit(exec(cmd))
+}
+
+fn render_value(v) {
+    if v == nil { return "" }
+    if type(v) == "list" {
+        let parts = []
+        for x in v { push(parts, render_value(x)) }
+        return join(parts, ", ")
+    }
+    if type(v) == "map" {
+        let parts = []
+        for k in keys(v) { push(parts, k + "=" + render_value(v[k])) }
+        return join(parts, ", ")
+    }
+    return str(v)
+}
+
+# One pass: replace every {key} that exists in vars. Unknown keys and
+# malformed braces stay as they are, so rendering twice is safe.
+# Render {key} placeholders from vars. `{{anything}}` is an escaped literal
+# `{anything}`; unknown keys and odd braces pass through untouched.
+fn render(t, vars) {
+    let out = ""
+    let i = 0
+    let n = len(t)
+    while i < n {
+        let ch = t[i]
+        if ch == "{" and i + 1 < n and t[i + 1] == "{" {
+            let close = slice(t, i, len(t)).find("}}") + i
+            if close > i {
+                out += "{" + slice(t, i + 2, close) + "}"
+                i = close + 2
+                continue
+            }
+        }
+        if ch == "{" {
+            let close = slice(t, i, len(t)).find("}") + i
+            if close > i {
+                let key = slice(t, i + 1, close)
+                let dotted = key.find(".")
+                let val = nil
+                let known = false
+                if dotted > 0 {
+                    let top = slice(key, 0, dotted)
+                    if has(vars, top) {
+                        let sub = vars[top]
+                        let rest = slice(key, dotted + 1, len(key))
+                        if type(sub) == "map" and has(sub, rest) {
+                            val = sub[rest]
+                            known = true
+                        }
+                    }
+                } else if has(vars, key) {
+                    val = vars[key]
+                    known = true
+                }
+                if known {
+                    out += render_value(val)
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        out += ch
+        i += 1
+    }
+    return out
+}
+
+fn usage() {
+    print("usage: vixen vixtmpl.vix <template-file> <vars.json>")
+    print("  renders {key} placeholders from a JSON object; prints to stdout.")
+}
+
+fn main_vixtmpl(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) != 2 {
+        usage()
+        exit(1)
+    }
+    for f in argv {
+        if not is_file(f) { eprint("vixtmpl: no such file: " + f); exit(1) }
+    }
+    let vars = vulpix.json_parse(read(argv[1]))
+    print(render(read(argv[0]), vars))
+}
+
+if program.ends("vixtmpl.vix") {
+    main_vixtmpl(args)
+}

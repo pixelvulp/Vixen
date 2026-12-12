@@ -1,6 +1,6 @@
 # Vixen Tools
 
-Eleven tools, each a single pure-Vixen file. No dependencies beyond the
+Fifteen tools, each a single pure-Vixen file. No dependencies beyond the
 language and the shell. Run them with `vixen <tool>.vix ...`.
 
 All of them are *hopping* tools: started on the default (ROM) interpreter,
@@ -23,6 +23,13 @@ Medium:
 - [vixdiff](#vixdiff) — structural JSON diff, by path
 - [vixinit](#vixinit) — scaffold a new project
 - [vixpublish](#vixpublish) — verify the import closure and pack a tarball
+
+Large:
+
+- [vixtest](#vixtest) — reusable test runner: module + CLI
+- [vixtoml](#vixtoml) — JSON → TOML converter
+- [vixtmpl](#vixtmpl) — tiny `{key}` template engine
+- [vixindex](#vixindex) — package index generator (the registry without a registry)
 
 ## preflight
 
@@ -190,3 +197,71 @@ vixpublish: wrote myfox.tar.gz (5120 bytes source, 1801 bytes packed)
 
 The default output name comes from `vulpix.json`'s `name`, or the entry's
 file stem.
+
+## vixtest
+
+A test runner in two shapes.
+
+As a **module** — per-assert counting inside one process:
+
+```
+import "vixtest.vix" as test
+
+test.check("addition", 1 + 1 == 2)
+test.check("greeting", greet() == "hello")
+test.report()          # prints "vixtest: 2 passed, 0 failed", exits 1 on failure
+```
+
+As a **CLI** — runs every `.vix` file in a directory (or one file) as its own
+interpreter process; a file passes when it exits 0:
+
+```
+$ vixen vixtest.vix tests/
+$ vixen vixtest.vix tests/ --filter vulpix   # only files matching "vulpix"
+PASS tests/vulpix.vix
+vixtest: 1 file(s) passed, 0 failed
+```
+
+One FAIL line per failing file (with its output), a total, and exit 1 when
+anything failed — wire it into CI as-is.
+
+## vixtoml
+
+JSON → TOML, on stdout. Objects become `[dotted.tables]`, arrays of scalars
+stay inline, arrays of objects become `[[array.of.tables]]` blocks, and JSON
+null — which TOML has no room for — is dropped with a note on stderr.
+
+```
+$ vixen vixtoml.vix vulpix.json > vulpix.toml
+```
+
+Round-trips through any TOML reader for the subset it emits.
+
+## vixtmpl
+
+`{key}` placeholders filled from a map, with dotted paths (`{user.name}`),
+list values comma-joined, `{{escaped}}` literals, and unknown keys left
+untouched.
+
+```
+$ vixen vixtmpl.vix config.tmpl vars.json > config.txt
+```
+
+As a module: `vixtmpl.render(t, vars)`. One quirk to know: Vixen string
+literals already interpolate `{x}` themselves, so pass templates read from
+files (the CLI's job) or built at runtime — not as literal source text.
+
+## vixindex
+
+Walks a directory of packages (each a folder with a `vulpix.json`), reads
+every manifest, and writes one `index.json` — name, version, entry, deps,
+and the ready-to-paste `import` line for each package, sorted by name.
+Folders without a valid manifest are skipped with a note.
+
+```
+$ vixen vixindex.vix ~/vixpkgs -o index.json
+vixindex: wrote index.json (12 package(s))
+```
+
+Git the file, curl it, ship it with `vixpublish` tarballs — the registry is
+just a file, matching Vixen's trust model.
