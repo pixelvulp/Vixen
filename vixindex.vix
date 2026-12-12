@@ -1,0 +1,114 @@
+# vixindex.vix — a package index generator: the registry without a registry.
+#
+#     vixen vixindex.vix                       # index ./vulpix_modules/
+#     vixen vixindex.vix ~/vixpkgs -o index.json
+#
+# Walks a directory of packages (each with a vulpix.json), reads every
+# manifest, and emits one index.json listing name, version, entry, deps and
+# the ready-to-paste import line for each. Git the result and curl it — no
+# server involved, matching Vixen's trust model.
+
+import "./vulpix.vix" as vulpix
+
+fn fail(msg) {
+    eprint("vixindex: " + msg)
+    exit(1)
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = "'" + replace(exe, "'", "'\\''") + "' --native '" +
+        replace(program, "'", "'\\''") + "'"
+    for a in argv {
+        cmd += " '" + replace(a, "'", "'\\''") + "'"
+    }
+    exit(exec(cmd))
+}
+
+fn import_line(name, entry) {
+    return "import \"vulpix_modules/" + name + "/" + entry + "\" as " + name
+}
+
+# One package dir -> its index record, or nil when it isn't a package.
+fn read_pkg(dir) {
+    let manifest = dir + "/vulpix.json"
+    if not is_file(manifest) { return nil }
+    let m = vulpix.json_parse(read(manifest))
+    if not has(m, "name") or not has(m, "entry") {
+        eprint("vixindex: skipping " + dir + " — vulpix.json needs name and entry")
+        return nil
+    }
+    if not is_file(dir + "/" + m.entry) {
+        eprint("vixindex: skipping " + dir + " — entry '" + m.entry + "' missing")
+        return nil
+    }
+    let version = "0.0.0"
+    if has(m, "version") { version = m.version }
+    let deps = {}
+    if has(m, "deps") and type(m.deps) == "map" { deps = m.deps }
+    return {
+        "name": m.name,
+        "version": version,
+        "entry": m.entry,
+        "deps": deps,
+        "import": import_line(m.name, m.entry)
+    }
+}
+
+fn build_index(root) {
+    let by_name = {}
+    for d in ls(root) {
+        let p = read_pkg(root + "/" + d)
+        if p != nil { by_name[p.name] = p }
+    }
+    let pkgs = []
+    for name in sort(keys(by_name)) {
+        push(pkgs, by_name[name])
+    }
+    return pkgs
+}
+
+fn usage() {
+    print("usage: vixen vixindex.vix [dir] [-o out.json]")
+    print("  indexes a directory of packages (default: vulpix_modules) into index.json.")
+}
+
+fn main_vixindex(argv) {
+    hop_to_fast_engine(argv)
+    let root = "vulpix_modules"
+    let out = ""
+    let i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-o" {
+            if i + 1 >= len(argv) { fail("-o needs a filename") }
+            out = argv[i + 1]
+            i += 2
+        } else if starts(a, "-") {
+            usage()
+            exit(1)
+        } else {
+            root = a
+            i += 1
+        }
+    }
+    if not is_dir(root) { fail("no such directory: " + root) }
+
+    let pkgs = build_index(root)
+    if len(pkgs) == 0 { fail("no packages (dirs with a vulpix.json) under " + root) }
+
+    let doc = {count: len(pkgs), packages: pkgs}
+    let text = vulpix.json_dump_pretty(doc, "")
+    if out == "" {
+        print(text)
+    } else {
+        write_file(out, text)
+        print("vixindex: wrote " + out + " (" + str(len(pkgs)) + " package(s))")
+    }
+}
+
+if program.ends("vixindex.vix") {
+    main_vixindex(args)
+}

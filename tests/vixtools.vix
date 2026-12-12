@@ -288,4 +288,95 @@ assert(r.code == 1, "vixbench CLI: failing run exits 1")
 # vixwatch's poll loop runs until ctrl-c, so its CLI is exercised by hand;
 # the mtime/same() units above cover the change detection.
 
+# ---------- large tier ----------
+
+import "../vixtest.vix" as vixtest
+import "../vixtoml.vix" as vixtoml
+import "../vixtmpl.vix" as vixtmpl
+import "../vixindex.vix" as vixindex
+
+# vixtest module: counting and reporting
+vixtest.reset()
+assert(vixtest.check("ok", true), "vixtest: passing check returns true")
+assert(not vixtest.check("bad", 1 == 2), "vixtest: failing check returns false")
+assert(vixtest.RESULTS.pass == 1 and vixtest.RESULTS.fail == 1, "vixtest: counts")
+assert(vixtest.RESULTS.fails == ["bad"], "vixtest: failure names kept")
+vixtest.reset()
+assert(vixtest.RESULTS.pass == 0 and vixtest.RESULTS.fail == 0, "vixtest: reset")
+vixtest.check("back to green", true)
+assert(vixtest.report(), "vixtest: report true when green")
+
+# vixtoml: JSON -> TOML subset
+let toml = vixtoml.vixtoml_text(
+    "{\"a\":1,\"b\":\"x\",\"c\":true,\"d\":null,\"e\":[1,2],\"f\":{\"g\":2},\"h\":[{\"k\":1}]}")
+assert(contains(toml, "a = 1\n"), "vixtoml: int scalar")
+assert(contains(toml, "b = \"x\"\n"), "vixtoml: string scalar")
+assert(contains(toml, "c = true\n"), "vixtoml: bool scalar")
+assert(contains(toml, "e = [1, 2]\n"), "vixtoml: inline scalar array")
+assert(contains(toml, "[f]\ng = 2\n"), "vixtoml: nested table")
+assert(contains(toml, "[[h]]\nk = 1\n"), "vixtoml: array of tables")
+assert(not contains(toml, "d ="), "vixtoml: null dropped")
+assert(ends(toml, "\n"), "vixtoml: final newline")
+
+# vixtmpl: note Vixen string literals interpolate {x} themselves, so tests
+# build template strings at runtime; the CLI path reads files (the real use).
+let ob = chr(123)
+let cb = chr(125)
+assert(vixtmpl.render(ob + "name" + cb, {"name": "fox"}) == "fox", "vixtmpl: basic")
+assert(vixtmpl.render(ob + "name" + cb + "/" + ob + "n" + cb, {"name": "f", "n": 2}) == "f/2",
+    "vixtmpl: two placeholders")
+assert(vixtmpl.render(ob + ob + "name" + cb + cb, {"name": "fox"}) == ob + "name" + cb,
+    "vixtmpl: escaped literal")
+assert(vixtmpl.render(ob + "nope" + cb, {}) == ob + "nope" + cb, "vixtmpl: unknown stays")
+assert(vixtmpl.render(ob + "o" + "." + "sub" + cb, {"o": {"sub": "deep"}}) == "deep",
+    "vixtmpl: dotted path")
+assert(vixtmpl.render(ob + "xs" + cb, {"xs": [1, "two"]}) == "1, two", "vixtmpl: list joined")
+
+# vixindex: import lines and index build
+assert(vixindex.import_line("fox-utils", "main.vix") ==
+    "import \"vulpix_modules/fox-utils/main.vix\" as fox-utils", "vixindex: import line")
+vulpix.mkdir_p(TMP + "/pkgs/zeta")
+vulpix.mkdir_p(TMP + "/pkgs/alpha")
+write_tmp("pkgs/zeta/vulpix.json", "{\"name\":\"zeta\",\"version\":\"2.0\",\"entry\":\"m.vix\"}\n")
+write_tmp("pkgs/zeta/m.vix", "let z = 1\n")
+write_tmp("pkgs/alpha/vulpix.json", "{\"name\":\"alpha\",\"entry\":\"a.vix\"}\n")
+write_tmp("pkgs/alpha/a.vix", "let a = 1\n")
+let idx = vixindex.build_index(TMP + "/pkgs")
+assert(len(idx) == 2, "vixindex: two packages")
+assert(idx[0].name == "alpha" and idx[1].name == "zeta", "vixindex: sorted by name")
+assert(idx[1].version == "2.0", "vixindex: version read")
+assert(idx[0].version == "0.0.0", "vixindex: default version")
+
+# ---------- large CLI smoke ----------
+
+write_tmp("tmpl.txt", "hi " + ob + "name" + cb + "\n")
+write_tmp("scalar.json", "5\n")
+r = run(V + "vixtmpl.vix " + TMP + "/tmpl.txt " + TMP + "/scalar.json")
+assert(r.code == 1, "vixtmpl CLI: non-object vars rejected")
+write_tmp("vars.json", "{\"name\":\"fox\"}\n")
+r = run(V + "vixtmpl.vix " + TMP + "/tmpl.txt " + TMP + "/vars.json")
+assert(r.code == 0 and trim(r.out) == "hi fox", "vixtmpl CLI: renders file")
+
+write_tmp("conv.json", "{\"n\":1,\"t\":{\"x\":2}}\n")
+r = run(V + "vixtoml.vix " + TMP + "/conv.json")
+assert(r.code == 0 and contains(r.out, "[t]\nx = 2\n"), "vixtoml CLI: converts")
+
+vulpix.mkdir_p(TMP + "/suite")
+write_tmp("suite/green.vix", "print(\"green\")\n")
+write_tmp("suite/red.vix", "assert(1 == 2, \"expected failure\")\n")
+r = run(V + "vixtest.vix " + TMP + "/suite --filter green")
+assert(r.code == 0 and contains(r.out, "PASS") and contains(r.out, "1 file(s) passed"),
+    "vixtest CLI: --filter runs matching file")
+r = run(V + "vixtest.vix " + TMP + "/suite/green.vix")
+assert(r.code == 0 and contains(r.out, "PASS " + TMP + "/suite/green.vix"),
+    "vixtest CLI: single file")
+r = run(V + "vixtest.vix " + TMP + "/suite/red.vix")
+assert(r.code == 1 and contains(r.out, "FAIL"), "vixtest CLI: failing file exits 1")
+
+r = run(V + "vixindex.vix " + TMP + "/pkgs -o " + TMP + "/index.json")
+assert(r.code == 0 and is_file(TMP + "/index.json"), "vixindex CLI: writes index")
+let back = vulpix.json_parse(read(TMP + "/index.json"))
+let back_pkgs = back.packages
+assert(back.count == 2 and back_pkgs[0].name == "alpha", "vixindex CLI: index parses")
+
 print("vixtools: all tests passed")

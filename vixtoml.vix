@@ -1,0 +1,139 @@
+# vixtoml.vix — JSON → TOML converter.
+#
+#     vixen vixtoml.vix package-lock.json > package-lock.toml
+#     vixen vixtoml.vix a.json --compact        # arrays stay inline
+#
+# Subset by design: objects become [tables] (nested paths dotted), arrays of
+# scalars stay inline, arrays of objects become [[array-of-table]] blocks,
+# and JSON null (which TOML has no room for) is dropped with a note.
+
+import "./vulpix.vix" as vulpix
+
+fn fail(msg) {
+    eprint("vixtoml: " + msg)
+    exit(1)
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = "'" + replace(exe, "'", "'\\''") + "' --native '" +
+        replace(program, "'", "'\\''") + "'"
+    for a in argv {
+        cmd += " '" + replace(a, "'", "'\\''") + "'"
+    }
+    exit(exec(cmd))
+}
+
+fn bare_key(k) {
+    for ch in k {
+        let ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+            (ch >= "0" and ch <= "9") or ch == "_" or ch == "-"
+        if not ok { return false }
+    }
+    return len(k) > 0
+}
+
+fn key_of(k) {
+    if bare_key(k) { return k }
+    return "\"" + replace(replace(k, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+fn show_scalar(v) {
+    let t = type(v)
+    if t == "str" { return vulpix.json_dump(v) }
+    if t == "bool" {
+        if v { return "true" }
+        return "false"
+    }
+    if v == nil { return "" }
+    return str(v)
+}
+
+fn is_scalar_array(xs) {
+    for x in xs {
+        if type(x) == "list" or type(x) == "map" { return false }
+    }
+    return true
+}
+
+# ---- emitters: scalars first, then sub-tables (TOML wants it that way) ----
+
+fn emit_table(v, prefix, out) {
+    for k in keys(v) {
+        let val = v[k]
+        if val == nil { continue }
+        let t = type(val)
+        if t == "map" { continue }
+        if t == "list" and not is_scalar_array(val) { continue }
+        push(out, key_of(k) + " = " + show_scalar(val))
+    }
+    for k in keys(v) {
+        let val = v[k]
+        if type(val) != "map" { continue }
+        let full = prefix + key_of(k)
+        push(out, "")
+        push(out, "[" + full + "]")
+        emit_table(val, full + ".", out)
+    }
+    for k in keys(v) {
+        let val = v[k]
+        if type(val) != "list" or is_scalar_array(val) { continue }
+        let full = prefix + key_of(k)
+        for item in val {
+            push(out, "")
+            push(out, "[[" + full + "]]")
+            emit_table(item, full + ".", out)
+        }
+    }
+}
+
+fn to_toml(v) {
+    if type(v) != "map" { fail("top level must be a JSON object") }
+    let out = []
+    let dropped = _count_nil(v)
+    emit_table(v, "", out)
+    let text = join(out, "\n")
+    if not ends(text, "\n") { text += "\n" }
+    if dropped > 0 {
+        eprint("vixtoml: note: " + str(dropped) + " null value(s) dropped (no null in TOML)")
+    }
+    return text
+}
+
+fn _count_nil(v) {
+    let n = 0
+    if type(v) == "map" {
+        for k in keys(v) {
+            if v[k] == nil { n += 1 }
+            n += _count_nil(v[k])
+        }
+    } else if type(v) == "list" {
+        for x in v { n += _count_nil(x) }
+    }
+    return n
+}
+
+fn usage() {
+    print("usage: vixen vixtoml.vix <file.json>")
+    print("  converts JSON to a TOML subset on stdout.")
+}
+
+fn main_vixtoml(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) != 1 or starts(argv[0], "-") {
+        usage()
+        exit(1)
+    }
+    if not is_file(argv[0]) { fail("no such file: " + argv[0]) }
+    write(vixtoml_text(read(argv[0])))
+}
+
+fn vixtoml_text(json_text) {
+    return to_toml(vulpix.json_parse(json_text))
+}
+
+if program.ends("vixtoml.vix") {
+    main_vixtoml(args)
+}

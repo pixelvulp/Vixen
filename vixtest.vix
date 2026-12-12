@@ -1,0 +1,154 @@
+# vixtest.vix — a reusable test runner: module + CLI.
+#
+# As a module (per-assert counts inside one process):
+#
+#     import "vixtest.vix" as test
+#     test.check("addition", 1 + 1 == 2)
+#     test.check("greeting", greet() == "hello")
+#     test.report()            # prints counts, exits 1 on failure
+#
+# As a CLI (runs every .vix file in a directory, or one file):
+#
+#     vixen vixtest.vix tests/              # run all tests/*.vix
+#     vixen vixtest.vix tests/ --filter fox # only files matching "fox"
+#     vixen vixtest.vix tests/all.vix       # a single file
+#
+# Each file runs as its own interpreter process; a file passes when it exits
+# 0. Output: one PASS/FAIL line per file, a total, exit 1 on any failure.
+
+fn fail(msg) {
+    eprint("vixtest: " + msg)
+    exit(1)
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# ---------- module state ----------
+
+let RESULTS = {pass: 0, fail: 0, fails: [], only: ""}
+
+fn check(name, cond) {
+    if cond {
+        RESULTS.pass += 1
+        return true
+    }
+    RESULTS.fail += 1
+    push(RESULTS.fails, name)
+    return false
+}
+
+fn reset() {
+    RESULTS = {pass: 0, fail: 0, fails: [], only: ""}
+}
+
+fn report() {
+    for name in RESULTS.fails {
+        eprint("vixtest: FAIL " + name)
+    }
+    print("vixtest: " + str(RESULTS.pass) + " passed, " + str(RESULTS.fail) + " failed")
+    if RESULTS.fail > 0 {
+        exit(1)
+    }
+    return true
+}
+
+# ---------- CLI ----------
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+# The interpreter to run test files with: this one, resolved.
+fn interpreter() {
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe != "" { return exe }
+    return "vixen"
+}
+
+fn usage() {
+    print("usage: vixen vixtest.vix <dir|file.vix> [--filter pat]")
+    print("  runs each .vix file as its own process; passes when it exits 0.")
+    print("  module use: import for per-assert check()/report() in one process.")
+}
+
+fn run_one(exe, path) {
+    let r = run(sh_quote(exe) + " " + sh_quote(path))
+    if r.ok {
+        print("PASS " + path)
+        return true
+    }
+    print("FAIL " + path + " (exit " + str(r.code) + ")")
+    if trim(r.err) != "" { ewrite(r.err) }
+    if trim(r.out) != "" { write(r.out) }
+    return false
+}
+
+fn main_vixtest(argv) {
+    hop_to_fast_engine(argv)
+    let target = ""
+    let filter = ""
+    let i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--filter" {
+            if i + 1 >= len(argv) { fail("--filter needs a pattern") }
+            filter = argv[i + 1]
+            i += 2
+        } else if starts(a, "-") {
+            usage()
+            exit(1)
+        } else {
+            if target != "" { usage(); exit(1) }
+            target = a
+            i += 1
+        }
+    }
+    if target == "" { usage(); exit(1) }
+
+    let exe = interpreter()
+    let files = []
+    if is_file(target) {
+        push(files, target)
+    } else if is_dir(target) {
+        for f in ls(target) {
+            if ends(f, ".vix") { push(files, target + "/" + f) }
+        }
+    } else {
+        fail("no such file or directory: " + target)
+    }
+    if filter != "" {
+        let kept = []
+        for f in files {
+            if contains(f, filter) { push(kept, f) }
+        }
+        files = kept
+    }
+    if len(files) == 0 { fail("no .vix files matched") }
+
+    let passed = 0
+    let failed = 0
+    let failed_names = []
+    for f in files {
+        if run_one(exe, f) {
+            passed += 1
+        } else {
+            failed += 1
+            push(failed_names, f)
+        }
+    }
+    print("vixtest: " + str(passed) + " file(s) passed, " + str(failed) + " failed")
+    if failed > 0 { exit(1) }
+}
+
+if program.ends("vixtest.vix") {
+    main_vixtest(args)
+}
