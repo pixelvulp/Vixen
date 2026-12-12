@@ -1,0 +1,115 @@
+# vixwatch.vix — re-run a command whenever a script or its imports change.
+#
+#     vixen vixwatch.vix main.vix                     # watch main.vix, run `vixen main.vix`
+#     vixen vixwatch.vix main.vix -- vixen main.vix   # watch main.vix, run your own command
+#
+# The watched set is the script plus its transitive imports (resolved the
+# same way the language resolves them), so editing a dependency re-runs too.
+# Polling with sleep(), no inotify. Ctrl-c to stop.
+
+import "./preflight.vix" as preflight
+
+fn fail(msg) {
+    eprint("vixwatch: " + msg)
+    exit(1)
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+# Hop to the fast engine when started on the ROM one (the $-primitives are
+# only visible there) — keeps the poll loop cheap.
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+# One `stat` call for the whole file set -> {path: mtime}. GNU stat layout.
+fn mtimes(files) {
+    let line = "stat -c \"%Y %n\" "
+    for f in files {
+        line += sh_quote(f) + " "
+    }
+    let r = run(line)
+    let out = {}
+    for l in split(trim(r.out), "\n") {
+        if trim(l) == "" { continue }
+        let sp = l.find(" ")
+        if sp < 0 { continue }
+        out[slice(l, sp + 1, len(l))] = trim(slice(l, 0, sp))
+    }
+    if len(keys(out)) != len(files) {
+        fail("stat failed — is your stat(1) GNU? (wanted " + str(len(files)) +
+            " files, got " + str(len(keys(out))) + ")")
+    }
+    return out
+}
+
+fn same(a, b) {
+    if len(keys(a)) != len(keys(b)) { return false }
+    for k in keys(a) {
+        if not has(b, k) or b[k] != a[k] { return false }
+    }
+    return true
+}
+
+fn run_command(cmd) {
+    print("\n--- vixwatch: " + date("%H:%M:%S") + " $ " + cmd)
+    let r = run(cmd)
+    write(r.out)
+    if trim(r.err) != "" { ewrite(r.err) }
+    if r.ok {
+        print("--- ok")
+    } else {
+        print("--- failed (exit " + str(r.code) + ")")
+    }
+    return r.ok
+}
+
+fn usage() {
+    print("usage: vixen vixwatch.vix <script.vix> [-- <command...>]")
+    print("  watches <script.vix> and its imports; runs <command> (default: vixen <script>)")
+    print("  on start and on every change. ctrl-c stops.")
+}
+
+fn main_vixwatch(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) == 0 {
+        usage()
+        exit(1)
+    }
+    let script = argv[0]
+    if not is_file(script) { fail("no such file: " + script) }
+    let files = preflight.import_closure(script)
+    if len(files) == 0 { fail("nothing to watch: " + script) }
+    let cmd = []
+    let sep = false
+    for i in 1..len(argv) {
+        if argv[i] == "--" { sep = true; continue }
+        if sep { push(cmd, sh_quote(argv[i])) }
+    }
+    let line = join(cmd, " ")
+    if line == "" { line = "vixen " + sh_quote(script) }
+    print("vixwatch: watching " + str(len(files)) + " file(s) until ctrl-c")
+    let prev = mtimes(files)
+    run_command(line)
+    while true {
+        sleep(0.5)
+        let now = mtimes(files)
+        if not same(prev, now) {
+            prev = now
+            run_command(line)
+        }
+    }
+}
+
+if program.ends("vixwatch.vix") {
+    main_vixwatch(args)
+}

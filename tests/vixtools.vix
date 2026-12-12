@@ -206,4 +206,86 @@ assert(r.code == 0 and trim(r.out) == "export FOXVAL=hello world", "logfox CLI: 
 r = run("./vixen preflight.vix " + TMP + "/cli_ok.vix")
 assert(r.code == 0, "preflight CLI: ROM engine hops to fast engine")
 
+# ---------- medium tier ----------
+
+import "../vixdiff.vix" as vixdiff
+import "../vixinit.vix" as vixinit
+import "../vixpublish.vix" as vixpublish
+import "../vixwatch.vix" as vixwatch
+import "../vixbench.vix" as vixbench
+
+# vixdiff: flattening and paths
+let flat = {}
+vixdiff.flatten({a: 1, b: ["x", {c: 2}]}, [], flat)
+assert(flat["a"] == 1, "vixdiff: scalar leaf")
+assert(flat["b[0]"] == "x", "vixdiff: array index path")
+assert(flat["b[1].c"] == 2, "vixdiff: nested path")
+assert(vixdiff.fmt_path(["a", "b", 0]) == "a.b[0]", "vixdiff: path format")
+assert(vixdiff.fmt_path([]) == "$", "vixdiff: root path")
+assert(vixdiff.show(nil) == "null", "vixdiff: nil shown as null")
+
+# vixbench: stats and formatting
+assert(vixbench.fmt_1(31.24) == "31.2", "vixbench: one decimal")
+assert(vixbench.fmt_2(1.456) == "1.46", "vixbench: two decimals")
+assert(vixbench.median([1.0, 2.0, 3.0]) == 2.0, "vixbench: odd median")
+assert(vixbench.median([1.0, 2.0, 3.0, 4.0]) == 2.5, "vixbench: even median")
+assert(vixbench.mean([2.0, 4.0]) == 3.0, "vixbench: mean")
+let bars = vixbench.histogram([1.0, 1.0, 5.0], 1.0, 5.0, 10)
+assert(len(bars) == 20, "vixbench: 20 buckets")
+assert(contains(bars[0], "#"), "vixbench: first bucket filled")
+
+# vixwatch: mtime snapshot and change detection
+write_tmp("watch_a.vix", "let a = 1\n")
+write_tmp("watch_b.vix", "import \"watch_a.vix\" as a\n")
+let snap = vixwatch.mtimes([TMP + "/watch_a.vix", TMP + "/watch_b.vix"])
+assert(len(keys(snap)) == 2, "vixwatch: mtimes for all files")
+assert(vixwatch.same(snap, snap), "vixwatch: identical snapshot")
+let snap2 = {}
+for k in keys(snap) { snap2[k] = snap[k] }
+snap2[TMP + "/watch_a.vix"] = "999999"
+assert(not vixwatch.same(snap, snap2), "vixwatch: changed mtime detected")
+snap2[TMP + "/extra.vix"] = "1"
+assert(not vixwatch.same(snap, snap2), "vixwatch: added file detected")
+
+# vixinit: name validation
+assert(vixinit.valid_name("my-fox_2"), "vixinit: good name")
+assert(not vixinit.valid_name(""), "vixinit: empty name")
+assert(not vixinit.valid_name("a/b"), "vixinit: path rejected")
+assert(not vixinit.valid_name("a b"), "vixinit: space rejected")
+
+# vixpublish: package naming
+write_tmp("pub_vulpix.json", "{\"name\":\"pubfox\",\"version\":\"0.1.0\"}\n")
+assert(vixpublish.pkg_name(TMP + "/watch_b.vix") == "watch_b", "vixpublish: name from stem")
+
+# ---------- medium CLI smoke ----------
+
+write_tmp("med_a.json", "{\"v\":1,\"xs\":[1]}\n")
+write_tmp("med_b.json", "{\"v\":2,\"xs\":[1,2],\"n\":true}\n")
+r = run(V + "vixdiff.vix " + TMP + "/med_a.json " + TMP + "/med_b.json")
+assert(r.code == 1 and contains(r.out, "~ v: 1 -> 2") and contains(r.out, "+ n = true"),
+    "vixdiff CLI: structural diff")
+r = run(V + "vixdiff.vix " + TMP + "/med_a.json " + TMP + "/med_a.json --quiet")
+assert(r.code == 0 and trim(r.out) == "vixdiff: identical (2 leaves)", "vixdiff CLI: identical")
+
+r = run("cd " + TMP + " && ../../vixen --native ../../vixinit.vix scaffolded")
+assert(r.code == 0 and is_file(TMP + "/scaffolded/main.vix"), "vixinit CLI: scaffolds")
+r = run("cd " + TMP + "/scaffolded && ../../../vixen --native main.vix")
+assert(r.code == 0 and contains(r.out, "hello"), "vixinit CLI: scaffold runs")
+r = run("cd " + TMP + " && ../../vixen --native ../../vixinit.vix scaffolded")
+assert(r.code == 1, "vixinit CLI: refuses existing")
+
+r = run("cd " + TMP + " && ../../vixen --native ../../vixpublish.vix watch_b.vix -o pub.tar.gz")
+assert(r.code == 0 and is_file(TMP + "/pub.tar.gz"), "vixpublish CLI: packs closure")
+r = run("cd " + TMP + " && ../../vixen --native ../../vixpublish.vix no_such.vix")
+assert(r.code == 1, "vixpublish CLI: missing entry fails")
+
+r = run(V + "vixbench.vix -n 2 -- sh -c 'true'")
+assert(r.code == 0 and contains(r.out, "min") and contains(r.out, "ms |"),
+    "vixbench CLI: report + histogram")
+r = run(V + "vixbench.vix -n 2 -- false")
+assert(r.code == 1, "vixbench CLI: failing run exits 1")
+
+# vixwatch's poll loop runs until ctrl-c, so its CLI is exercised by hand;
+# the mtime/same() units above cover the change detection.
+
 print("vixtools: all tests passed")

@@ -1,11 +1,13 @@
 # Vixen Tools
 
-Six small tools, each a single pure-Vixen file. No dependencies beyond the
+Eleven tools, each a single pure-Vixen file. No dependencies beyond the
 language and the shell. Run them with `vixen <tool>.vix ...`.
 
-All six are *hopping* tools: started on the default (ROM) interpreter, they
-re-exec themselves on the built-in fast interpreter (`vixen --native`) so
-large inputs stay fast. You never need to pass `--native` yourself.
+All of them are *hopping* tools: started on the default (ROM) interpreter,
+they re-exec themselves on the built-in fast interpreter (`vixen --native`)
+so large inputs stay fast. You never need to pass `--native` yourself.
+
+Small:
 
 - [preflight](#preflight) — check a script's external command requirements
 - [vixdoc](#vixdoc) — Markdown API docs from `fn` + comments
@@ -13,6 +15,14 @@ large inputs stay fast. You never need to pass `--native` yourself.
 - [vixrun](#vixrun) — a tiny task runner
 - [logfox](#logfox) — tail + filter + colorize a log file
 - [vixenv](#vixenv) — .env loader
+
+Medium:
+
+- [vixwatch](#vixwatch) — re-run a command when a script or its imports change
+- [vixbench](#vixbench) — time a command N times, with a histogram
+- [vixdiff](#vixdiff) — structural JSON diff, by path
+- [vixinit](#vixinit) — scaffold a new project
+- [vixpublish](#vixpublish) — verify the import closure and pack a tarball
 
 ## preflight
 
@@ -107,3 +117,76 @@ $ eval "$(vixen vixenv.vix export)" && ./build.sh
 ```
 
 `run` execs the command with the variables set, so its exit code is yours.
+
+## vixwatch
+
+A dev loop without inotify: watches a script and its transitive imports
+(resolved the way the language resolves them), polls their mtimes twice a
+second with one `stat` call, and re-runs your command on any change —
+including the first run, immediately.
+
+```
+$ vixen vixwatch.vix main.vix                        # runs `vixen main.vix`
+$ vixen vixwatch.vix main.vix -- ./vixen main.vix    # your own command
+```
+
+Editing a dependency re-runs too. Ctrl-c stops.
+
+## vixbench
+
+Times a command N times (default 10) with `time()` around a fresh `run()`,
+so shell startup is included, and reports min / median / mean / max plus a
+20-bucket ASCII histogram. Any failed run is fatal (exit 1).
+
+```
+$ vixen vixbench.vix -n 20 -- vixen main.vix
+$ vixen vixbench.vix -n 50 -- vixen --native vulpix.vix list
+```
+
+Handy for interpreter-vs-`--native` comparisons.
+
+## vixdiff
+
+Structural diff of two JSON files: leaves are compared by path, so added
+(`+`), removed (`-`) and changed (`~`) values print as a changelog instead
+of line noise. Arrays compare by index. `--quiet` prints nothing and only
+sets the exit code.
+
+```
+$ vixen vixdiff.vix vulpix.lock vulpix.lock.new
+~ revs."fox-utils": "a1b2c3" -> "d4e5f6"
++ deps."new-fox" = "9i8k7l"
+```
+
+Exit 0 when identical, 1 when different — scriptable.
+
+## vixinit
+
+Scaffolds a new project: `main.vix` (a runnable hello), `tests/all.vix`
+(assert-based, passes out of the box), `vulpix.json`, `vix.tasks` for
+vixrun, `.gitignore`, and a README. Refuses to touch an existing directory.
+
+```
+$ vixen vixinit.vix myfox
+vixinit: created myfox/
+  myfox/main.vix
+  ...
+next: cd myfox && vixen main.vix
+```
+
+## vixpublish
+
+"What would I ship?" Verifies the entry point's whole import graph resolves
+(unresolvable imports and cycles are fatal), lists the closure with sizes,
+and packs exactly those files into a tarball. Nothing is executed, nothing
+is uploaded — a tar you can git and curl, matching Vixen's trust model.
+
+```
+$ vixen vixpublish.vix main.vix -o myfox.tar.gz
+vixpublish: 3 file(s) in the import closure of main.vix
+  ...
+vixpublish: wrote myfox.tar.gz (5120 bytes source, 1801 bytes packed)
+```
+
+The default output name comes from `vulpix.json`'s `name`, or the entry's
+file stem.

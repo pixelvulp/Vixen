@@ -1,0 +1,130 @@
+# vixinit.vix — scaffold a Vixen project.
+#
+#     vixen vixinit.vix myfox
+#
+# Creates:
+#     myfox/
+#       main.vix        hello-world entry point
+#       tests/all.vix   an assert-based test that runs with `vixen tests/all.vix`
+#       vulpix.json     package manifest for vulpix.vix
+#       vix.tasks       tasks for vixrun.vix
+#       .gitignore
+#       README.md
+#
+# Refuses to touch an existing directory.
+
+fn fail(msg) {
+    eprint("vixinit: " + msg)
+    exit(1)
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = "'" + replace(exe, "'", "'\\''") + "' --native '" + replace(program, "'", "'\\''") + "'"
+    for a in argv {
+        cmd += " '" + replace(a, "'", "'\\''") + "'"
+    }
+    exit(exec(cmd))
+}
+
+fn valid_name(name) {
+    if len(name) == 0 { return false }
+    for ch in name {
+        let ok = (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" or ch == "." or (ch >= "A" and ch <= "Z")
+        if not ok { return false }
+    }
+    return true
+}
+
+fn write_one(root, rel, text, made) {
+    let p = root + "/" + rel
+    write_file(p, text)
+    push(made, rel)
+}
+
+fn main_vixinit(argv) {
+    hop_to_fast_engine(argv)
+    if len(argv) != 1 or starts(argv[0], "-") {
+        print("usage: vixen vixinit.vix <name>")
+        exit(1)
+    }
+    let name = argv[0]
+    if not valid_name(name) { fail("bad project name: " + name) }
+    if exists(name) { fail("'" + name + "' already exists — not touching it") }
+
+    let made = []
+    mkdir(name)
+    mkdir(name + "/tests")
+
+    write_one(name, "main.vix", join([
+        "# " + name + " — say hello.",
+        "",
+        "fn greet(who) {",
+        "    return \"hello, \" + who + \" ~^._.^~\"",
+        "}",
+        "",
+        "if len(args) > 0 {",
+        "    print(greet(args[0]))",
+        "} else {",
+        "    print(greet(\"world\"))",
+        "}",
+        ""
+    ], "\n"), made)
+
+    write_one(name, "tests/all.vix", join([
+        "# tests for " + name + " — run with: vixen tests/all.vix",
+        "",
+        "import \"../main.vix\" as main_mod",
+        "",
+        "assert(main_mod.greet(\"fox\") == \"hello, fox ~^._.^~\", \"greet()\")",
+        "print(\"" + name + ": all tests passed\")",
+        ""
+    ], "\n"), made)
+
+    write_one(name, "vulpix.json", join([
+        "{",
+        "  \"name\": \"" + name + "\",",
+        "  \"version\": \"0.1.0\",",
+        "  \"entry\": \"main.vix\",",
+        "  \"deps\": {}",
+        "}",
+        ""
+    ], "\n"), made)
+
+    write_one(name, "vix.tasks", join([
+        "# tasks for vixrun: vixen vixrun.vix <task>",
+        "run = \"vixen main.vix\"",
+        "test = \"vixen tests/all.vix\"",
+        ""
+    ], "\n"), made)
+
+    write_one(name, ".gitignore", join([
+        "vulpix_modules/",
+        "vulpix_cache/",
+        "*.tar.gz",
+        ""
+    ], "\n"), made)
+
+    write_one(name, "README.md", join([
+        "# " + name,
+        "",
+        "A [Vixen](https://github.com/pixelvulp/Vixen) project.",
+        "",
+        "    vixen main.vix          # run it",
+        "    vixen tests/all.vix     # test it",
+        "    vixen vixrun.vix        # list tasks (from the Vixen tools)",
+        ""
+    ], "\n"), made)
+
+    print("vixinit: created " + name + "/")
+    for rel in made {
+        print("  " + name + "/" + rel)
+    }
+    print("next: cd " + name + " && vixen main.vix")
+}
+
+if program.ends("vixinit.vix") {
+    main_vixinit(args)
+}

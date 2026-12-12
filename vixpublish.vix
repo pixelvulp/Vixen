@@ -1,0 +1,95 @@
+# vixpublish.vix — "what would I ship?" for a Vixen project.
+#
+#     vixen vixpublish.vix main.vix                 # -> main-vixpublish.tar.gz
+#     vixen vixpublish.vix main.vix -o myfox.tar.gz
+#
+# Verifies the whole import graph resolves (unresolvable imports and cycles
+# are fatal), lists exactly the files in the closure, and packs them into a
+# tarball. Nothing is executed and nothing is uploaded — a tar you can git
+# and curl, matching Vixen's trust model.
+
+import "./vulpix.vix" as vulpix
+
+fn fail(msg) {
+    eprint("vixpublish: " + msg)
+    exit(1)
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = sh_quote(exe) + " --native " + sh_quote(program)
+    for a in argv {
+        cmd += " " + sh_quote(a)
+    }
+    exit(exec(cmd))
+}
+
+fn pkg_name(entry) {
+    let manifest = vulpix.dirname(entry) + "/vulpix.json"
+    if is_file(manifest) {
+        let m = vulpix.json_parse(read(manifest))
+        if has(m, "name") and type(m.name) == "str" { return m.name }
+    }
+    return vulpix.stem_of(entry)
+}
+
+fn usage() {
+    print("usage: vixen vixpublish.vix <entry.vix> [-o out.tar.gz]")
+}
+
+fn main_vixpublish(argv) {
+    hop_to_fast_engine(argv)
+    let entry = ""
+    let out = ""
+    let i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-o" {
+            if i + 1 >= len(argv) { fail("-o needs a filename") }
+            out = argv[i + 1]
+            i += 2
+        } else if starts(a, "-") {
+            usage()
+            exit(1)
+        } else {
+            if entry != "" { usage(); exit(1) }
+            entry = a
+            i += 1
+        }
+    }
+    if entry == "" { usage(); exit(1) }
+    if out == "" { out = pkg_name(entry) + "-vixpublish.tar.gz" }
+    if not is_file(entry) { fail("no such file: " + entry) }
+
+    let graph = vulpix.graph_of(entry)
+    let files = graph.order
+    print("vixpublish: " + str(len(files)) + " file(s) in the import closure of " + entry)
+    let total = 0
+    let list = ""
+    for f in files {
+        let size = len(read(f))
+        total += size
+        print("  " + f + " (" + str(size) + " bytes)")
+        list += " " + sh_quote(f)
+    }
+
+    let tar = "tar czf " + sh_quote(out) + list
+    let r = run(tar)
+    if not r.ok {
+        ewrite(r.err)
+        fail("tar failed")
+    }
+    let gz = int(trim(run("stat -c %s " + sh_quote(out)).out))
+    print("vixpublish: wrote " + out + " (" + str(total) + " bytes source, " +
+        str(gz) + " bytes packed)")
+}
+
+if program.ends("vixpublish.vix") {
+    main_vixpublish(args)
+}
