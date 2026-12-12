@@ -1,24 +1,55 @@
 #!/usr/bin/env vixen
-# sysinfo.vix — a tiny system report using shell commands
-
-print("== system report ==")
-
+# foxfetch — a tiny system report using shell commands
+print("")
+print("  /\\_/\\")
+print(" ( o.o )")
+print("  >   <")
+print("")
+print("== Vixen report ==")
+print("")
+let osrel = run("grep '^PRETTY_NAME=' /etc/os-release")
+if osrel.ok {
+    let name = osrel.out.trim()
+    name = name.slice(name.find("=") + 1, len(name))
+    name = name.trim("\"")
+    print("distro:  " + name)
+}
 let r = run("uname -sr")
 if r.ok {
     print("system:  " + r.out.trim())
 }
-
+let cpu = run("lscpu | grep 'Model name'")
+if cpu.ok {
+    let model = cpu.out.trim()
+    model = model.slice(model.find(":") + 1, len(model)).trim()
+    print("cpu:     " + model)
+}
+let gpu = run("lspci | grep -E 'VGA|3D'")
+if gpu.ok {
+    let line = gpu.out.trim()
+    // drop the slot and class: "00.0 VGA compatible controller: " -> ""
+    let first = line.find(":")
+    let rest = line.slice(first + 1, len(line)).trim()
+    // drop the vendor prefix: "Advanced Micro Devices, Inc. [AMD/ATI] " -> ""
+    let vendor_end = rest.find("] ")
+    let name = rest.slice(vendor_end + 2, len(rest)).trim()
+    // drop the trailing "(rev e7)"
+    let rev_start = name.find(" (rev")
+    if rev_start > 0 {
+        name = name.slice(0, rev_start)
+    }
+    print("gpu:     " + name)
+}
 print("user:    " + env("USER", "unknown"))
 print("home:    " + env("HOME", "unknown"))
 print("shell:   " + env("SHELL", "unknown"))
+print("term:    " + env("TERM", "unknown"))
 print("cwd:     " + pwd())
-
 let disks = run("df -h /")
 if disks.ok {
     print("")
     print(disks.out.trim())
 }
-
 let up = run("uptime -p")
 if up.ok {
     print("uptime:  " + up.out.trim())
