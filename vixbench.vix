@@ -1,0 +1,148 @@
+# vixbench.vix — time a command N times; min / median / max and a histogram.
+#
+#     vixen vixbench.vix -n 20 -- vixen main.vix
+#     vixen vixbench.vix -n 50 -- vixen --native vulpix.vix list
+#
+# Each run is timed with time() around a fresh `run()`, so shell startup is
+# included — bench the whole pipeline, like a user runs it. Exit 1 if any
+# run fails.
+
+fn fail(msg) {
+    eprint("vixbench: " + msg)
+    exit(1)
+}
+
+fn sh_quote(s) {
+    return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = "'" + replace(exe, "'", "'\\''") + "' --native '" + replace(program, "'", "'\\''") + "'"
+    for a in argv {
+        cmd += " '" + replace(a, "'", "'\\''") + "'"
+    }
+    exit(exec(cmd))
+}
+
+fn fmt_1(x) {
+    return str(int(x * 10.0 + 0.5) / 10.0)
+}
+
+fn fmt_2(x) {
+    return str(int(x * 100.0 + 0.5) / 100.0)
+}
+
+fn median(xs) {
+    let n = len(xs)
+    if n == 0 { return 0.0 }
+    let mid = int(n / 2)
+    if n % 2 == 1 { return xs[mid] }
+    return (xs[mid - 1] + xs[mid]) / 2.0
+}
+
+fn mean(xs) {
+    if len(xs) == 0 { return 0.0 }
+    let s = 0.0
+    for x in xs { s += x }
+    return s / len(xs)
+}
+
+# 20 buckets across [lo, hi], bars up to `width` columns.
+fn histogram(xs, lo, hi, width) {
+    if hi <= lo { hi = lo + 1.0 }
+    let nb = 20
+    let counts = []
+    for i in 0..nb { push(counts, 0) }
+    for x in xs {
+        let b = int((x - lo) / (hi - lo) * nb)
+        if b >= nb { b = nb - 1 }
+        if b < 0 { b = 0 }
+        counts[b] += 1
+    }
+    let top = 1
+    for c in counts { if c > top { top = c } }
+    let bars = []
+    for i in 0..nb {
+        let blo = lo + (hi - lo) * i / nb
+        let bhi = lo + (hi - lo) * (i + 1) / nb
+        let w = int(counts[i] * width / top)
+        let bar = ""
+        for j in 0..w { bar += "#" }
+        push(bars, "  " + fmt_1(blo) + " - " + fmt_1(bhi) + " ms | " + bar)
+    }
+    return bars
+}
+
+fn fmt_ms(ms) {
+    return fmt_1(ms) + " ms"
+}
+
+fn usage() {
+    print("usage: vixen vixbench.vix [-n runs] [-- command...]")
+    print("  times the command N times (default 10) and reports min/median/max/mean")
+    print("  plus a histogram. exit 1 if any run fails.")
+}
+
+fn main_vixbench(argv) {
+    hop_to_fast_engine(argv)
+    let runs = 10
+    let cmd = []
+    let sep = false
+    let i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--" {
+            sep = true
+        } else if not sep and a == "-n" {
+            if i + 1 >= len(argv) { fail("-n needs a number") }
+            runs = int(argv[i + 1])
+            if runs < 1 { fail("-n must be >= 1") }
+            i += 1
+        } else if not sep and starts(a, "-n") and len(a) > 2 {
+            runs = int(slice(a, 2, len(a)))
+            if runs < 1 { fail("-n must be >= 1") }
+        } else if sep {
+            push(cmd, sh_quote(a))
+        } else {
+            usage()
+            exit(1)
+        }
+        i += 1
+    }
+    let line = join(cmd, " ")
+    if len(cmd) == 0 { usage(); exit(1) }
+
+    print("vixbench: " + str(runs) + " run(s) of: " + line)
+    let xs = []
+    for k in 0..runs {
+        let t0 = time()
+        let r = run(line)
+        let dt = (time() - t0) * 1000.0
+        if not r.ok {
+            eprint("vixbench: run " + str(k + 1) + " failed (exit " + str(r.code) + ")")
+            exit(1)
+        }
+        push(xs, dt)
+        write(".")
+    }
+    print("")
+    let sorted = sort(xs)
+    let lo = sorted[0]
+    let hi = sorted[len(sorted) - 1]
+    print("  min    " + fmt_ms(lo))
+    print("  median " + fmt_ms(median(sorted)))
+    print("  mean   " + fmt_ms(mean(xs)))
+    print("  max    " + fmt_ms(hi))
+    print("  ratio  " + fmt_2(hi / (lo + 0.001)) + "x max/min")
+    print("")
+    for line in histogram(xs, lo, hi, 40) {
+        print(line)
+    }
+}
+
+if program.ends("vixbench.vix") {
+    main_vixbench(args)
+}

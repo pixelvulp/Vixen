@@ -1,0 +1,141 @@
+# vixdiff.vix — structural diff of two JSON files, by path.
+#
+#     vixen vixdiff.vix vulpix.lock vulpix.lock.new
+#     vixen vixdiff.vix a.json b.json --quiet
+#
+# Prints added (+), removed (-) and changed (~) leaves as path expressions,
+# so a lockfile review reads like a changelog instead of line noise.
+# Exit 0 when equal, 1 when different.
+
+import "./vulpix.vix" as vulpix
+
+fn fail(msg) {
+    eprint("vixdiff: " + msg)
+    exit(1)
+}
+
+fn hop_to_fast_engine(argv) {
+    if has(globals(), "$int") { return }
+    let exe = trim(run("readlink /proc/$PPID/exe").out)
+    if exe == "" { return }
+    let cmd = "'" + replace(exe, "'", "'\\''") + "' --native '" + replace(program, "'", "'\\''") + "'"
+    for a in argv {
+        cmd += " '" + replace(a, "'", "'\\''") + "'"
+    }
+    exit(exec(cmd))
+}
+
+fn is_leaf(v) {
+    return type(v) != "list" and type(v) != "map"
+}
+
+fn fmt_path(parts) {
+    let out = ""
+    for p in parts {
+        if type(p) == "int" {
+            out += "[" + str(p) + "]"
+        } else if out == "" {
+            out = p
+        } else {
+            out += "." + p
+        }
+    }
+    if out == "" { out = "$" }
+    return out
+}
+
+fn show(v) {
+    if v == nil { return "null" }
+    return vulpix.json_dump(v)
+}
+
+# Flatten any JSON value into {path-string: leaf}. Arrays are compared by
+# index; objects by key.
+fn flatten(v, parts, out) {
+    if is_leaf(v) {
+        out[fmt_path(parts)] = v
+        return
+    }
+    if type(v) == "map" {
+        for k in keys(v) {
+            push(parts, k)
+            flatten(v[k], parts, out)
+            pop(parts)
+        }
+        return
+    }
+    let i = 0
+    for item in v {
+        push(parts, i)
+        flatten(item, parts, out)
+        pop(parts)
+        i += 1
+    }
+}
+
+fn diff_trees(a, b, quiet) {
+    let fa = {}
+    let fb = {}
+    flatten(a, [], fa)
+    flatten(b, [], fb)
+    let changes = 0
+    let paths = []
+    for p in keys(fa) { push(paths, p) }
+    for p in keys(fb) { if not has(fa, p) { push(paths, p) } }
+    paths = sort(paths)
+    for p in paths {
+        let ina = has(fa, p)
+        let inb = has(fb, p)
+        if ina and not inb {
+            print("- " + p + " = " + show(fa[p]))
+            changes += 1
+        } else if inb and not ina {
+            print("+ " + p + " = " + show(fb[p]))
+            changes += 1
+        } else if fa[p] != fb[p] {
+            print("~ " + p + ": " + show(fa[p]) + " -> " + show(fb[p]))
+            changes += 1
+        }
+    }
+    if changes == 0 {
+        print("vixdiff: identical (" + str(len(keys(fa))) + " leaves)")
+    } else if not quiet {
+        print("vixdiff: " + str(changes) + " change(s), " + str(len(keys(fb))) + " -> " +
+            str(len(keys(fa))) + " leaves")
+    }
+    return changes
+}
+
+fn usage() {
+    print("usage: vixen vixdiff.vix <a.json> <b.json> [--quiet]")
+}
+
+fn main_vixdiff(argv) {
+    hop_to_fast_engine(argv)
+    let files = []
+    let quiet = false
+    for a in argv {
+        if a == "--quiet" or a == "-q" {
+            quiet = true
+        } else if starts(a, "-") {
+            usage()
+            exit(1)
+        } else {
+            push(files, a)
+        }
+    }
+    if len(files) != 2 { usage(); exit(1) }
+    for f in files {
+        if not is_file(f) { fail("no such file: " + f) }
+    }
+    let a = nil
+    let b = nil
+    a = vulpix.json_parse(read(files[0]))
+    b = vulpix.json_parse(read(files[1]))
+    let changes = diff_trees(a, b, quiet)
+    if changes > 0 { exit(1) }
+}
+
+if program.ends("vixdiff.vix") {
+    main_vixdiff(args)
+}
