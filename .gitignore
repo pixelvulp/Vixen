@@ -1,0 +1,6 @@
+/vixen
+/ada
+*.o
+vixen_vix.h
+build/
+tests/.ada_tmp/

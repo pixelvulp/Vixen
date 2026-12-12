@@ -1,0 +1,108 @@
+# elf.vix — the shared emitter: little-endian byte builders, a few x86-64
+# instruction encoders, and the ELF64 image layout, all in pure Vixen.
+#
+# Both forges use it: forge.vix forges a program that prints a message,
+# compile.vix compiles Vixen source into a native executable. No assembler,
+# no linker, no compiler toolchain — just bytes.
+
+# ---------- little-endian byte builders ----------
+
+fn u8(n) {
+    return byte(n)
+}
+
+fn u16(n) {
+    let s = ""
+    let i = 0
+    while i < 2 {
+        let b = n % 256
+        if b < 0 { b += 256 }
+        s += byte(b)
+        n = floor((n - b) / 256)
+        i += 1
+    }
+    return s
+}
+
+fn u32(n) {
+    let s = ""
+    let i = 0
+    while i < 4 {
+        let b = n % 256
+        if b < 0 { b += 256 }
+        s += byte(b)
+        n = floor((n - b) / 256)
+        i += 1
+    }
+    return s
+}
+
+# Vixen's / promotes to float, which is exact only up to 2^53 — so a
+# 64-bit value is split into two exact 32-bit halves before byte work.
+fn u64(n) {
+    let lo = n % 4294967296
+    if lo < 0 { lo += 4294967296 }
+    let hi = floor((n - lo) / 4294967296)
+    if hi < 0 { hi += 4294967296 }
+    return u32(lo) + u32(hi)
+}
+
+# ---------- x86-64 instruction builders ----------
+#
+# Register numbers follow the instruction encoding:
+# rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6 rdi=7 (r8-r15 = 8-15)
+
+fn mov_r32_imm(reg, imm) {
+    return byte(184 + reg) + u32(imm)
+}
+
+fn mov_r64_imm(reg, imm) {
+    return byte(72) + byte(184 + reg) + u64(imm)
+}
+
+fn xor_r32(a, b) {
+    return byte(49) + byte(192 + a * 8 + b)
+}
+
+fn syscall() {
+    return byte(15) + byte(5)
+}
+
+# ---------- ELF64 layout ----------
+
+let EHDR_SIZE = 64
+let PHDR_SIZE = 56
+let CODE_OFF = EHDR_SIZE + PHDR_SIZE
+let BASE = 4194304
+let CODE_VADDR = BASE + CODE_OFF
+
+fn elf_headers(entry, filesz) {
+    # ELF header
+    let e = u8(127) + u8(69) + u8(76) + u8(70)
+    e += u8(2) + u8(1) + u8(1) + u8(0)          # 64-bit, little-endian, v1, SysV
+    e += u8(0) + u8(0) + u8(0) + u8(0)          # padding
+    e += u8(0) + u8(0) + u8(0) + u8(0)
+    e += u16(2)                                 # e_type: ET_EXEC
+    e += u16(62)                                # e_machine: x86-64
+    e += u32(1)                                 # e_version
+    e += u64(entry)                             # e_entry
+    e += u64(EHDR_SIZE)                         # e_phoff
+    e += u64(0)                                 # e_shoff
+    e += u32(0)                                 # e_flags
+    e += u16(EHDR_SIZE)                         # e_ehsize
+    e += u16(PHDR_SIZE)                         # e_phentsize
+    e += u16(1)                                 # e_phnum
+    e += u16(0) + u16(0) + u16(0)               # e_shentsize, e_shnum, e_shstrndx
+
+    # program header: one readable+executable LOAD covering the whole file
+    let p = u32(1)                              # p_type: PT_LOAD
+    p += u32(5)                                 # p_flags: R + X
+    p += u64(0)                                 # p_offset
+    p += u64(BASE)                              # p_vaddr
+    p += u64(BASE)                              # p_paddr
+    p += u64(filesz)                            # p_filesz
+    p += u64(filesz)                            # p_memsz
+    p += u64(4096)                              # p_align
+
+    return e + p
+}

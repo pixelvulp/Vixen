@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Ada and run the suite
+        run: |
+          make test
+          make examples
+      - name: Manifest seal check
+        run: |
+          ./ada examples/hello.ada build/manifest-check --manifest
+          cat build/manifest-check.manifest
+          grep -q "keeper" build/manifest-check.manifest
